@@ -19,6 +19,8 @@ public final class InputEventTap {
     public var onMouseDragMoved: ((CGPoint) -> Void)?
     public var onMouseDragEnded: (() -> Void)?
     public var onTopScreenEdgeHoverChanged: ((Bool) -> Void)?
+    /// Notifies when the user begins or ends a normal (unmodified) macOS left-mouse drag (e.g. dragging a floating game window's titlebar).
+    public var onNativeMouseDragStateChanged: ((Bool) -> Void)?
 
     private var keyBinds: [KeyBindDef] = []
     private var mouseBinds: [MouseBindDef] = []
@@ -33,6 +35,8 @@ public final class InputEventTap {
 
     private var isDraggingViaMod = false
     private var activeDragButton: Int?
+    private var isPassthroughLeftButtonDown = false
+    private var isNativeLeftDragActive = false
     private var isHoveringTopEdge = false
 
     public init(config: HyperConfig) {
@@ -229,6 +233,9 @@ public final class InputEventTap {
                 }
                 return nil
             }
+            if btn == 0 {
+                isPassthroughLeftButtonDown = true
+            }
             return Unmanaged.passUnretained(event)
 
         case .leftMouseDragged, .rightMouseDragged:
@@ -239,6 +246,12 @@ public final class InputEventTap {
                     self?.onMouseDragMoved?(loc)
                 }
                 return nil
+            }
+            if btn == 0 && isPassthroughLeftButtonDown && !isNativeLeftDragActive {
+                isNativeLeftDragActive = true
+                DispatchQueue.main.async { [weak self] in
+                    self?.onNativeMouseDragStateChanged?(true)
+                }
             }
             return Unmanaged.passUnretained(event)
 
@@ -251,6 +264,15 @@ public final class InputEventTap {
                     self?.onMouseDragEnded?()
                 }
                 return nil
+            }
+            if btn == 0 {
+                isPassthroughLeftButtonDown = false
+                if isNativeLeftDragActive {
+                    isNativeLeftDragActive = false
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onNativeMouseDragStateChanged?(false)
+                    }
+                }
             }
             return Unmanaged.passUnretained(event)
 

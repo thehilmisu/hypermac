@@ -9,12 +9,14 @@ import Metal
 final class MockWindowDriver: WindowDriverProtocol {
     var windows: [WindowMetadata] = []
     var appliedFrames: [UInt32: CGRect] = [:]
+    var liveDraggedFrames: [UInt32: CGRect] = [:]
     var parkedPositions: [UInt32: CGPoint] = [:]
     var closedWindows: [UInt32] = []
     var focusedWindowId: UInt32?
 
     func isAccessibilityTrusted(prompt: Bool) -> Bool { true }
     func scanManageableWindows() -> [WindowMetadata] { windows }
+    func queryLiveWindowFrame(windowId: UInt32, pid: Int32) -> CGRect? { liveDraggedFrames[windowId] }
 
     func applyFrame(_ frame: CGRect, to windowId: UInt32, pid: Int32, isFinalSnap: Bool) {
         appliedFrames[windowId] = frame
@@ -947,5 +949,75 @@ final class HyperMacTests: XCTestCase {
         Thread.sleep(forTimeInterval: 1.05)
         mgr.handleExternalWindowActivated(windowId: 301, pid: 700, source: .appActivation)
         XCTAssertEqual(mgr.currentActiveWorkspaceId(), 3, "Intentional Cmd+Tab to Chrome from another app must still switch to WS 3")
+    }
+
+    func testFloatingGameWindowNativeDragAndSystemSettingsMinWidthAdaptation() throws {
+        // 1. Verify System Settings auto-floats centered by default so its ~715pt minimum width never overflows a 660pt half-tile
+        let rules = HyperConfig.defaultDevWindowRules()
+        let sysSettings = WindowMetadata(
+            windowId: 40, pid: 400,
+            bundleId: "com.apple.systempreferences", appName: "System Settings",
+            title: "Accessibility",
+            currentFrame: CGRect(x: 0, y: 0, width: 715, height: 620)
+        )
+        let settingsPolicy = WindowRuleMatcher.resolve(for: sysSettings, rules: rules)
+        XCTAssertEqual(settingsPolicy.placement, .floating)
+        XCTAssertTrue(settingsPolicy.shouldCenter)
+
+        // 2. Verify dragging a floating Godot/Rotorworks game window by its native titlebar updates the yellow focus border at 120 Hz!
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let driver = MockWindowDriver()
+        var cfg = HyperConfig.withOmarchyDefaults()
+        cfg.animationsEnabled = false
+
+        let mgr = WorkspaceManager(
+            config: cfg,
+            driver: driver,
+            parkedJournal: ParkedWindowJournal(journalURL: tempDir.appendingPathComponent("p.json")),
+            sessionStore: WorkspaceSessionStore(sessionURL: tempDir.appendingPathComponent("s.json"))
+        )
+        mgr.updateMonitors([MonitorDescriptor(id: 1, name: "Retina", frame: CGRect(x: 0, y: 0, width: 1352, height: 878))])
+
+        let rotorworks = WindowMetadata(
+            windowId: 777, pid: 900,
+            bundleId: "org.godotengine.godot", appName: "Godot",
+            title: "Rotorworks (DEBUG)",
+            currentFrame: CGRect(x: 200, y: 120, width: 960, height: 540)
+        )
+        mgr.reconcileWindows([rotorworks])
+        XCTAssertEqual(mgr.windows[777]?.placement, .floating)
+
+        // Simulate user dragging Rotorworks natively by its macOS titlebar to (340, 210)
+        let draggedRect = CGRect(x: 340, y: 210, width: 960, height: 540)
+        driver.liveDraggedFrames[777] = draggedRect
+        mgr.setNativeMouseDragActive(true)
+        let frameTick = mgr.tickAnimations()
+        XCTAssertEqual(frameTick.activeWindowFrame, draggedRect, "Focus border must track floating game window live during native titlebar drag")
+        mgr.setNativeMouseDragActive(false)
+        XCTAssertEqual(mgr.windows[777]?.floatingFrame, draggedRect)
+
+        // Also verify programmatic game window move/resize via AXWindowMoved / reconcileWindows updates focus border immediately
+        var movedGame = rotorworks
+        movedGame.currentFrame = CGRect(x: 80, y: 60, width: 1100, height: 640)
+        mgr.reconcileWindows([movedGame])
+        XCTAssertEqual(mgr.tickAnimations().activeWindowFrame, movedGame.currentFrame)
+
+        // 3. Verify tiled window enforcing a 715pt minimum width on a 1352pt screen adapts sibling split ratio & focus border width
+        let leftTerm = WindowMetadata(windowId: 801, pid: 910, bundleId: "com.mitchellh.ghostty", appName: "Ghostty", title: "zsh", currentFrame: CGRect(x: 10, y: 40, width: 660, height: 800))
+        let wideMinApp = WindowMetadata(windowId: 802, pid: 920, bundleId: "com.custom.wide", appName: "WideApp", title: "Main", currentFrame: CGRect(x: 680, y: 40, width: 715, height: 800))
+        mgr.reconcileWindows([leftTerm, wideMinApp])
+
+        let assignedRight = try XCTUnwrap(mgr.windows[802]?.targetFrame)
+        XCTAssertLessThan(assignedRight.width, 680) // Initially ~660pt on 1352pt screen
+
+        // macOS clamps WideApp to 715pt minimum width -> handleObservedActualFrame shrinks left neighbor & updates targetFrame!
+        let clampedActual = CGRect(x: assignedRight.maxX - 715, y: assignedRight.minY, width: 715, height: assignedRight.height)
+        mgr.handleObservedActualFrame(windowId: 802, actualFrame: clampedActual)
+        XCTAssertEqual(mgr.windows[802]?.targetFrame.width, 715)
+        let adjustedLeft = try XCTUnwrap(mgr.windows[801]?.targetFrame)
+        XCTAssertLessThanOrEqual(adjustedLeft.maxX, clampedActual.minX, "Sibling tile must shrink so minimum-width window never overlaps")
     }
 }

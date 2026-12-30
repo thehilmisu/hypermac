@@ -129,9 +129,12 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
         axService.onExternalWindowFocused = { [weak self] wid, pid, source in
             self?.workspaceManager.handleExternalWindowActivated(windowId: wid, pid: pid, source: source)
         }
+        axService.onActualFrameCommitted = { [weak self] wid, actualRect in
+            self?.workspaceManager.handleObservedActualFrame(windowId: wid, actualFrame: actualRect)
+        }
         axService.startObservingWorkspaceNotifications()
 
-        // Wire demand-driven Metal border overlay in lockstep with WorkspaceManager's bezier tick
+        // Wire demand-driven Metal border overlay in lockstep with WorkspaceManager's bezier & native-drag tick
         metalCoordinator.frameProvider = { [weak self] now in
             guard let self else {
                 return (nil, false, [], [], OmarchyTheme.tokyoNight.background, .withOmarchyDefaults(), false)
@@ -144,7 +147,7 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
                 floatingOccluders: frames.floatingOccluderFrames,
                 themeBackground: self.themeManager.currentTheme.background,
                 config: self.config,
-                isAnimating: self.workspaceManager.animator.hasActiveAnimations
+                isAnimating: self.workspaceManager.animator.hasActiveAnimations || self.workspaceManager.isTrackingNativeMouseDrag
             )
         }
 
@@ -176,6 +179,9 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
         }
         inputTap.onTopScreenEdgeHoverChanged = { [weak self] hoveringTop in
             self?.topBarController.setYieldingToNativeMenuBar(hoveringTop)
+        }
+        inputTap.onNativeMouseDragStateChanged = { [weak self] dragging in
+            self?.workspaceManager.setNativeMouseDragActive(dragging)
         }
         if !inputTap.start() {
             toastController.showToast(

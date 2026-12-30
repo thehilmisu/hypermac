@@ -480,8 +480,12 @@ public struct HyperConfig: Codable, Equatable, Sendable {
             WindowRuleDef(effect: .float, classPattern: "(?i)(org\\.godotengine\\.godot|Godot)", titlePattern: "^(Project Settings|Editor Settings|Create New Node|Attach Node Script|Export|Import.*)$"),
             WindowRuleDef(effect: .float, classPattern: "(?i)(org\\.godotengine\\.godot|Godot)", subrolePattern: "^(AXDialog|AXSheet|AXFloatingWindow)$"),
 
-            // Generic macOS system settings / installer / archive utilities
-            WindowRuleDef(effect: .float, classPattern: "^(com\\.apple\\.systempreferences|System Settings|com\\.apple\\.finder)$", subrolePattern: "^(AXDialog|AXSheet)$")
+            // macOS System Settings enforces a ~715pt minimum two-column width; auto-float centered like Omarchy settings tools
+            WindowRuleDef(effect: .float, classPattern: "^(com\\.apple\\.systempreferences|System Settings)$"),
+            WindowRuleDef(effect: .center, classPattern: "^(com\\.apple\\.systempreferences|System Settings)$"),
+
+            // Generic macOS Finder / installer sheets & dialogs
+            WindowRuleDef(effect: .float, classPattern: "^(com\\.apple\\.finder|Finder)$", subrolePattern: "^(AXDialog|AXSheet)$")
         ]
     }
 
@@ -620,5 +624,7 @@ public struct HyperConfig: Codable, Equatable, Sendable {
     windowrulev2 = float, class:^(com\\.apple\\.dt\\.Xcode|Xcode)$, title:^(Open Quickly|Devices and Simulators|Organizer|Settings|Preferences)$
     windowrulev2 = float, class:(?i)(org\\.godotengine\\.godot|Godot), title:\\(DEBUG\\)
     windowrulev2 = center, class:(?i)(org\\.godotengine\\.godot|Godot), title:\\(DEBUG\\)
+    windowrulev2 = float, class:^(com\\.apple\\.systempreferences|System Settings)$
+    windowrulev2 = center, class:^(com\\.apple\\.systempreferences|System Settings)$
     """
 }

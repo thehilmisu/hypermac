@@ -68,6 +68,7 @@ public protocol WindowDriverProtocol: AnyObject {
     func isAccessibilityTrusted(prompt: Bool) -> Bool
     func scanManageableWindows() -> [WindowMetadata]
     func scanWindowSnapshot() -> WindowScanResult
+    func queryLiveWindowFrame(windowId: UInt32, pid: Int32) -> CGRect?
     func applyFrame(_ frame: CGRect, to windowId: UInt32, pid: Int32, isFinalSnap: Bool)
     func applyPositionOnly(_ origin: CGPoint, to windowId: UInt32, pid: Int32)
     func focusWindow(_ windowId: UInt32, pid: Int32, warpCursorTo center: CGPoint?)
@@ -77,6 +78,10 @@ public protocol WindowDriverProtocol: AnyObject {
 public extension WindowDriverProtocol {
     func scanWindowSnapshot() -> WindowScanResult {
         WindowScanResult(windows: scanManageableWindows())
+    }
+
+    func queryLiveWindowFrame(windowId: UInt32, pid: Int32) -> CGRect? {
+        nil
     }
 }
 
@@ -89,6 +94,8 @@ public enum ExternalFocusSource: Equatable, Sendable {
 public final class LiveAXWindowService: WindowDriverProtocol {
     public var onWindowsChanged: (() -> Void)?
     public var onExternalWindowFocused: ((UInt32, Int32, ExternalFocusSource) -> Void)?
+    /// Fired after a final frame snap when macOS clamped the window to a minimum/maximum size different from `target`.
+    public var onActualFrameCommitted: ((UInt32, CGRect) -> Void)?
 
     private var elementByWindowId: [UInt32: AXUIElement] = [:]
     private var observersByPid: [Int32: AXObserver] = [:]
@@ -385,6 +392,18 @@ public final class LiveAXWindowService: WindowDriverProtocol {
         )
     }
 
+    /// Ultra-fast (~30µs) WindowServer query for live 120 Hz tracking during native macOS titlebar drags & corner resizes.
+    public func queryLiveWindowFrame(windowId: UInt32, pid: Int32) -> CGRect? {
+        if let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(windowId)) as? [[String: Any]],
+           let entry = list.first,
+           let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
+           let rect = CGRect(dictionaryRepresentation: boundsDict),
+           rect.width >= 48, rect.height >= 48 {
+            return rect
+        }
+        return nil
+    }
+
     public func applyFrame(_ frame: CGRect, to windowId: UInt32, pid: Int32, isFinalSnap: Bool) {
         lock.lock()
         guard let elem = elementByWindowId[windowId] else {
@@ -428,6 +447,15 @@ public final class LiveAXWindowService: WindowDriverProtocol {
 
             if let followUp {
                 Self.writeFrame(followUp, to: elem)
+            }
+
+            if isFinalSnap, let actual = Self.readFrameResult(elem).frame {
+                let targetExecuted = followUp ?? target
+                if abs(actual.width - targetExecuted.width) > 3.0 || abs(actual.height - targetExecuted.height) > 3.0 {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onActualFrameCommitted?(windowId, actual)
+                    }
+                }
             }
         }
     }
@@ -678,6 +706,8 @@ public final class LiveAXWindowService: WindowDriverProtocol {
             kAXWindowCreatedNotification,
             kAXUIElementDestroyedNotification,
             kAXFocusedWindowChangedNotification,
+            kAXWindowMovedNotification,
+            kAXWindowResizedNotification,
             kAXWindowMiniaturizedNotification,
             kAXWindowDeminiaturizedNotification,
             kAXTitleChangedNotification

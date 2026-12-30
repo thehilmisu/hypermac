@@ -94,6 +94,7 @@ public final class WorkspaceManager {
     public private(set) var focusedMonitorId: UInt32 = 0
     public private(set) var focusedWindowId: UInt32?
     public private(set) var isScratchpadVisible: Bool = false
+    public private(set) var isTrackingNativeMouseDrag: Bool = false
 
     public private(set) var workspaces: [Int: WorkspaceState] = [:]
     public private(set) var windows: [UInt32: ManagedWindow] = [:]
@@ -409,6 +410,19 @@ public final class WorkspaceManager {
             let wasMinimized = existingWin.isMinimized
             if existingWin.metadata.title != freshMeta.title || existingWin.metadata.appName != freshMeta.appName {
                 metadataChanged = true
+            }
+            // Keep floating window border & saved coordinates synced when the user drags it by its native macOS titlebar
+            // or when a game/app (like Godot/Rotorworks) moves or resizes its own window!
+            if existingWin.placement == .floating && !existingWin.isParked && dragSession == nil {
+                if abs(existingWin.floatingFrame.origin.x - freshMeta.currentFrame.origin.x) > 0.5 ||
+                   abs(existingWin.floatingFrame.origin.y - freshMeta.currentFrame.origin.y) > 0.5 ||
+                   abs(existingWin.floatingFrame.size.width - freshMeta.currentFrame.size.width) > 0.5 ||
+                   abs(existingWin.floatingFrame.size.height - freshMeta.currentFrame.size.height) > 0.5 {
+                    existingWin.floatingFrame = freshMeta.currentFrame
+                    existingWin.targetFrame = freshMeta.currentFrame
+                    animator.cancel(windowId: wid)
+                    metadataChanged = true
+                }
             }
             existingWin.metadata = freshMeta
             existingWin.isAppHidden = false
@@ -1137,6 +1151,76 @@ public final class WorkspaceManager {
         onStateChanged?()
     }
 
+    /// Toggles 120 Hz live window-bounds tracking during a native macOS titlebar drag or window-edge resize.
+    public func setNativeMouseDragActive(_ active: Bool) {
+        guard isTrackingNativeMouseDrag != active else { return }
+        isTrackingNativeMouseDrag = active
+        if !active, let fid = focusedWindowId, var win = windows[fid], !win.isParked {
+            if let finalLiveRect = driver.queryLiveWindowFrame(windowId: fid, pid: win.metadata.pid) {
+                if win.placement == .floating {
+                    win.floatingFrame = finalLiveRect
+                    win.targetFrame = finalLiveRect
+                    windows[fid] = win
+                    persistSessionSnapshot()
+                } else {
+                    // Tiled window was dragged/resized natively: snap cleanly back to tiled layout or honor live frame
+                    relayoutAllVisibleWorkspaces(animated: true)
+                }
+            }
+        }
+        onStateChanged?()
+    }
+
+    /// Called when macOS enforces a minimum/maximum window size constraint different from the target tile size
+    /// (e.g. an app with a 715pt minimum width inside a 660pt half-tile): adapts the split ratio so sibling tiles
+    /// shrink without overlapping and syncs `targetFrame` so the Metal focus border matches the window's true width.
+    public func handleObservedActualFrame(windowId: UInt32, actualFrame: CGRect) {
+        guard var win = windows[windowId], !win.isParked, !win.isHiddenOrMinimized else { return }
+
+        if win.placement == .floating {
+            win.floatingFrame = actualFrame
+            win.targetFrame = actualFrame
+            windows[windowId] = win
+            onStateChanged?()
+            return
+        }
+
+        guard win.placement == .tiled else { return }
+        let widthExcess = actualFrame.width - win.targetFrame.width
+        let wsId = win.workspaceId
+
+        if widthExcess > 4.0, var ws = workspaces[wsId] {
+            let mon = monitorShowingOrActive(for: wsId)
+            let usable = usableMonitorBounds(for: mon, fullBleed: false)
+            let ratioBump = Double(widthExcess / max(400.0, usable.width))
+            if ratioBump > 0.005 && ratioBump < 0.35 {
+                if ws.layoutKind == .dwindle, let tree = ws.dwindleTree {
+                    let adjusted = tree.adjustingRatio(around: windowId, delta: ratioBump, preferredAxis: .horizontal)
+                    if adjusted != tree {
+                        ws.dwindleTree = adjusted
+                        workspaces[wsId] = ws
+                        // Re-solve sibling frames without re-triggering infinite loops if already close
+                        let gapsIn = CGFloat(config.general.gapsIn)
+                        let gapsOut = CGFloat(config.general.gapsOut)
+                        let canvas = usable.insetBy(dx: gapsOut, dy: gapsOut)
+                        let newFrames = adjusted.computeFrames(in: canvas, gapsIn: gapsIn)
+                        for (otherId, rect) in newFrames where otherId != windowId {
+                            if var otherWin = windows[otherId], !otherWin.isParked {
+                                otherWin.targetFrame = rect
+                                windows[otherId] = otherWin
+                                driver.applyFrame(rect, to: otherId, pid: otherWin.metadata.pid, isFinalSnap: false)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        win.targetFrame = actualFrame
+        windows[windowId] = win
+        onStateChanged?()
+    }
+
     // MARK: - 120 Hz Display Frame Step
 
     public func tickAnimations(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> (
@@ -1155,6 +1239,20 @@ public final class WorkspaceManager {
             if let win = windows[wid], !win.isParked && !win.isHiddenOrMinimized {
                 driver.applyFrame(rect, to: wid, pid: win.metadata.pid, isFinalSnap: true)
             }
+        }
+
+        // 120 Hz live tracking while the user natively drags/resizes a window (e.g. moving a floating game window by its titlebar)
+        if isTrackingNativeMouseDrag,
+           let fid = focusedWindowId,
+           var fwin = windows[fid],
+           !fwin.isParked,
+           !fwin.isHiddenOrMinimized,
+           let liveRect = driver.queryLiveWindowFrame(windowId: fid, pid: fwin.metadata.pid) {
+            fwin.targetFrame = liveRect
+            if fwin.placement == .floating {
+                fwin.floatingFrame = liveRect
+            }
+            windows[fid] = fwin
         }
 
         var activeFrame: CGRect?
