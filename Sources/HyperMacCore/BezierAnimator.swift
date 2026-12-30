@@ -134,13 +134,16 @@ public final class WindowAnimator {
         !tracks.isEmpty
     }
 
+    /// Queues an interpolated bezier track if animations are enabled and duration > 5ms.
+    /// Returns `true` when an async animation track was started, or `false` when the caller must apply `targetFrame` immediately.
+    @discardableResult
     public func animate(
         windowId: UInt32,
         from currentFrame: CGRect,
         to targetFrame: CGRect,
         now: TimeInterval = ProcessInfo.processInfo.systemUptime,
         config: HyperConfig
-    ) {
+    ) -> Bool {
         let rule = config.animations["windows"]
         let enabled = config.animationsEnabled && (rule?.enabled ?? true)
         let duration = enabled ? (rule?.durationSeconds ?? 0.18) : 0.0
@@ -148,7 +151,7 @@ public final class WindowAnimator {
         let effectiveStart = tracks[windowId]?.frame(at: now) ?? currentFrame
         if duration <= 0.005 || effectiveStart.equalTo(targetFrame) {
             tracks.removeValue(forKey: windowId)
-            return
+            return false
         }
 
         let curveName = rule?.curveName ?? "easeOutQuint"
@@ -161,6 +164,7 @@ public final class WindowAnimator {
             duration: duration,
             bezier: UnitBezier(curve: curveDef)
         )
+        return true
     }
 
     public func cancel(windowId: UInt32) {

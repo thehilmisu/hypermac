@@ -59,6 +59,35 @@ public enum TerminalResolver {
         proc.arguments = ["-lc", command]
         try? proc.run()
     }
+
+    /// Opens or focuses a visible Finder file-browser window at `directoryPath` (default `~`) so Finder
+    /// tiles onto the current workspace even when Finder previously had zero open windows.
+    public static func openFinderWindow(at directoryPath: String = NSHomeDirectory()) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        proc.arguments = [directoryPath]
+        try? proc.run()
+    }
+
+    /// Immediately engages the macOS Lock Screen regardless of display-sleep password delay settings.
+    public static func lockScreenImmediately() {
+        typealias SACLockScreenFn = @convention(c) () -> Void
+        if let handle = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_LAZY),
+           let sym = dlsym(handle, "SACLockScreenImmediate") {
+            let lockFn = unsafeBitCast(sym, to: SACLockScreenFn.self)
+            lockFn()
+            return
+        }
+        // Fallback: synthesize macOS global Lock Screen shortcut (Ctrl + Cmd + Q)
+        let src = CGEventSource(stateID: .hidSystemState)
+        if let down = CGEvent(keyboardEventSource: src, virtualKey: 12, keyDown: true), // 12 = kVK_ANSI_Q
+           let up = CGEvent(keyboardEventSource: src, virtualKey: 12, keyDown: false) {
+            down.flags = [.maskControl, .maskCommand]
+            up.flags = [.maskControl, .maskCommand]
+            down.post(tap: .cghidEventTap)
+            up.post(tap: .cghidEventTap)
+        }
+    }
 }
 
 // MARK: - Fuzzy Matcher & App/Window Launcher (`Opt + Space`)
@@ -492,12 +521,20 @@ public final class OmarchyPaletteController {
                 "/Applications",
                 "/System/Applications",
                 "/System/Applications/Utilities",
+                "/System/Library/CoreServices/Applications",
                 "\(NSHomeDirectory())/Applications",
                 "\(NSHomeDirectory())/Downloads"
             ]
             var found: [URL] = []
             var seenNames = Set<String>()
             let fm = FileManager.default
+
+            // Always include Finder.app explicitly (/System/Library/CoreServices/Finder.app)
+            let finderPath = "/System/Library/CoreServices/Finder.app"
+            if fm.fileExists(atPath: finderPath) {
+                seenNames.insert("finder.app")
+                found.append(URL(fileURLWithPath: finderPath))
+            }
 
             for dir in dirs {
                 guard let items = try? fm.contentsOfDirectory(atPath: dir) else { continue }
@@ -593,6 +630,10 @@ public final class OmarchyPaletteController {
         case .openWindow(let wid, _):
             onFocusWindow?(wid)
         case .application(let url):
+            if url.lastPathComponent.lowercased() == "finder.app" {
+                TerminalResolver.openFinderWindow()
+                return
+            }
             let cfg = NSWorkspace.OpenConfiguration()
             cfg.activates = true
             NSWorkspace.shared.openApplication(at: url, configuration: cfg, completionHandler: nil)

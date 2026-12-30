@@ -30,11 +30,12 @@ swift test
 | Keybind | Action |
 |---|---|
 | `Left-Opt + Return` | Launch terminal (`Ghostty → Kitty → Terminal.app` auto-detected) |
+| `Left-Opt + N` | Open a Finder file-browser window at `~` (also indexed in `Left-Opt + Space`) |
 | `Left-Opt + Space` | Open Fuzzy App & Open-Window Launcher (across Workspaces `1–9`) |
 | `Left-Opt + Shift + Space` | Open Nested Omarchy Menu (Themes, Style, Layout, Config, System) |
 | `Left-Opt + W` | Close focused window (`AXCloseButton`, not just a single tab) |
-| `Left-Opt + H / J / K / L` | Focus window left / down / up / right (crosses monitors seamlessly) |
-| `Left-Opt + Shift + H / J / K / L` | Swap / move window left / down / up / right |
+| `Left-Opt + Arrow Keys` (or `H/J/K/L`) | Focus window left / down / up / right (crosses monitors seamlessly) |
+| `Left-Opt + Shift + Arrow Keys` (or `H/J/K/L`) | Swap / move window left / down / up / right |
 | `Left-Opt + 1..9` | Switch current monitor to Virtual Workspace `1..9` (0ms instant) |
 | `Left-Opt + Shift + 1..9` | Move active window to Virtual Workspace `1..9` |
 | `Left-Opt + S` / `Left-Opt + Shift + S` | Toggle / send active window to Scratchpad workspace |

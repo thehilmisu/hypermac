@@ -33,6 +33,12 @@ public struct ManagedWindow: Equatable, Sendable {
     public var floatingFrame: CGRect
     public var naturalAspectRatio: CGFloat
     public var isParked: Bool
+    public var isAppHidden: Bool
+    public var isMinimized: Bool
+
+    public var isHiddenOrMinimized: Bool {
+        isAppHidden || isMinimized
+    }
 
     public init(
         metadata: WindowMetadata,
@@ -41,7 +47,9 @@ public struct ManagedWindow: Equatable, Sendable {
         targetFrame: CGRect,
         floatingFrame: CGRect,
         naturalAspectRatio: CGFloat,
-        isParked: Bool = false
+        isParked: Bool = false,
+        isAppHidden: Bool = false,
+        isMinimized: Bool = false
     ) {
         self.metadata = metadata
         self.workspaceId = workspaceId
@@ -50,6 +58,8 @@ public struct ManagedWindow: Equatable, Sendable {
         self.floatingFrame = floatingFrame
         self.naturalAspectRatio = naturalAspectRatio
         self.isParked = isParked
+        self.isAppHidden = isAppHidden
+        self.isMinimized = isMinimized
     }
 }
 
@@ -71,6 +81,11 @@ public struct WorkspaceState: Equatable, Sendable {
 /// Core single-process tiling, workspace, parking, scratchpad, and mouse-drag state machine.
 public final class WorkspaceManager {
     public static let scratchpadWorkspaceId = 0
+    private static let fallbackMonitor = MonitorDescriptor(
+        id: 0,
+        name: "Primary Display",
+        frame: CGRect(x: 0, y: 0, width: 1440, height: 900)
+    )
 
     public private(set) var config: HyperConfig
     public private(set) var monitors: [MonitorDescriptor] = []
@@ -85,10 +100,15 @@ public final class WorkspaceManager {
 
     public let animator = WindowAnimator()
     public let parkedJournal: ParkedWindowJournal
+    public let sessionStore: WorkspaceSessionStore
     private let driver: WindowDriverProtocol
     private var suppressExternalFocusUntil: TimeInterval = 0
+    private var didApplyInitialSessionMonitorBindings = false
+    private var didCompleteInitialWindowScan = false
+    private var lastKnownWorkspaceByMonitorId: [UInt32: Int] = [:]
+    private var lastKnownWorkspaceByMonitorName: [String: Int] = [:]
+    private var explicitWorkspaceLayouts: Set<Int> = []
 
-    // Mouse interactive drag state
     private struct ActiveDragSession {
         var windowId: UInt32
         var action: MouseDragAction
@@ -98,35 +118,63 @@ public final class WorkspaceManager {
     }
     private var dragSession: ActiveDragSession?
 
+    /// Fired whenever workspaces, windows, focus, or animations mutate (used by Top Bar and demand-driven Metal renderer).
     public var onStateChanged: (() -> Void)?
 
     public init(
         config: HyperConfig,
         driver: WindowDriverProtocol,
-        parkedJournal: ParkedWindowJournal = ParkedWindowJournal()
+        parkedJournal: ParkedWindowJournal = ParkedWindowJournal(),
+        sessionStore: WorkspaceSessionStore = WorkspaceSessionStore()
     ) {
         self.config = config
         self.driver = driver
         self.parkedJournal = parkedJournal
+        self.sessionStore = sessionStore
 
+        let savedLayouts = sessionStore.initialSnapshot?.workspaceLayouts ?? [:]
         for wsId in 0...9 {
-            workspaces[wsId] = WorkspaceState(id: wsId, layoutKind: config.general.layout)
+            if let savedKind = savedLayouts[wsId] {
+                workspaces[wsId] = WorkspaceState(id: wsId, layoutKind: savedKind)
+                if savedKind != config.general.layout {
+                    explicitWorkspaceLayouts.insert(wsId)
+                }
+            } else {
+                workspaces[wsId] = WorkspaceState(id: wsId, layoutKind: config.general.layout)
+            }
         }
     }
 
     // MARK: - Monitor & Config Lifecycle
 
     public func updateMonitors(_ newMonitors: [MonitorDescriptor]) {
-        guard !newMonitors.isEmpty else { return }
+        guard !newMonitors.isEmpty else {
+            // Preserve `lastKnownWorkspaceByMonitor*` across transient zero-display states (sleep / clamshell)
+            self.monitors = []
+            self.activeWorkspaceByMonitor = [:]
+            onStateChanged?()
+            return
+        }
+
         self.monitors = newMonitors
 
         var usedWorkspaces = Set<Int>()
         var updatedBindings: [UInt32: Int] = [:]
 
+        let savedMonitorMap = !didApplyInitialSessionMonitorBindings
+            ? (sessionStore.initialSnapshot?.activeWorkspaceByMonitorName ?? [:])
+            : [:]
+        didApplyInitialSessionMonitorBindings = true
+
         for monitor in newMonitors {
-            if let existing = activeWorkspaceByMonitor[monitor.id], !usedWorkspaces.contains(existing) {
-                updatedBindings[monitor.id] = existing
-                usedWorkspaces.insert(existing)
+            let candidate = activeWorkspaceByMonitor[monitor.id]
+                ?? lastKnownWorkspaceByMonitorId[monitor.id]
+                ?? lastKnownWorkspaceByMonitorName[monitor.name]
+                ?? savedMonitorMap[monitor.name]
+
+            if let candidate, (1...9).contains(candidate), !usedWorkspaces.contains(candidate) {
+                updatedBindings[monitor.id] = candidate
+                usedWorkspaces.insert(candidate)
             } else {
                 let nextFree = (1...9).first { !usedWorkspaces.contains($0) } ?? 1
                 updatedBindings[monitor.id] = nextFree
@@ -134,46 +182,82 @@ public final class WorkspaceManager {
             }
         }
         activeWorkspaceByMonitor = updatedBindings
+        recordLastKnownMonitorWorkspaces()
 
         if !newMonitors.contains(where: { $0.id == focusedMonitorId }) {
             focusedMonitorId = newMonitors[0].id
         }
+
+        let anchorMonitor = activeMonitor()
+
+        // Clamp every managed window's saved floatingFrame & targetFrame onto connected displays
+        // so unplugged-monitor windows never restore or float off-screen!
+        for wid in Array(windows.keys) {
+            guard var win = windows[wid] else { continue }
+            win.floatingFrame = ensureRectOnConnectedMonitors(win.floatingFrame, preferredMonitor: anchorMonitor)
+            win.targetFrame = ensureRectOnConnectedMonitors(win.targetFrame, preferredMonitor: anchorMonitor)
+            windows[wid] = win
+        }
+
+        // Park any windows belonging to workspaces that are not currently visible on a connected display,
+        // updating their ParkedWindowJournal rescue frames onto `anchorMonitor` as well.
+        for wsId in 0...9 where !isWorkspaceVisible(wsId) {
+            if let ws = workspaces[wsId] {
+                for wid in ws.orderedWindowIds {
+                    parkSingleWindow(wid, on: anchorMonitor, forceReapplyOrigin: true)
+                }
+            }
+        }
+
         relayoutAllVisibleWorkspaces(animated: false)
+
+        if let fid = focusedWindowId, let fwin = windows[fid], !isWindowCurrentlyVisible(fwin) {
+            focusedWindowId = preferredFocusWindow(in: currentActiveWorkspaceId())
+        }
+        onStateChanged?()
     }
 
     public func applyConfig(_ newConfig: HyperConfig) {
         let layoutChanged = (newConfig.general.layout != self.config.general.layout)
         self.config = newConfig
         if layoutChanged {
-            for wsId in 0...9 {
+            for wsId in 0...9 where !explicitWorkspaceLayouts.contains(wsId) {
                 workspaces[wsId]?.layoutKind = newConfig.general.layout
             }
         }
         relayoutAllVisibleWorkspaces(animated: true)
+        onStateChanged?()
     }
 
-    /// Restores any leftover parked windows found in `~/.local/state/hypermac/parked.json` from a prior crash.
     public func recoverStaleParkedWindowsIfNeeded(liveService: LiveAXWindowService? = nil) {
         let stale = parkedJournal.loadStaleRecords()
         guard !stale.isEmpty else { return }
         for record in stale {
+            let safeFrame = monitors.isEmpty
+                ? record.originalFrame
+                : ensureRectOnConnectedMonitors(record.originalFrame, preferredMonitor: activeMonitor())
             if let liveService {
-                liveService.restoreFrameSynchronously(record.originalFrame, windowId: record.windowId, pid: record.pid)
+                liveService.restoreFrameSynchronously(safeFrame, windowId: record.windowId, pid: record.pid)
             } else {
-                driver.applyFrame(record.originalFrame, to: record.windowId, pid: record.pid, isFinalSnap: true)
+                driver.applyFrame(safeFrame, to: record.windowId, pid: record.pid, isFinalSnap: true)
             }
         }
         parkedJournal.clear()
     }
 
-    /// Synchronously unparks every currently parked window (invoked on normal quit or SIGINT/SIGTERM).
+    /// Synchronously unparks every currently parked window on quit or SIGINT/SIGTERM while preserving `session.json`.
     public func restoreAllParkedWindowsOnExit(liveService: LiveAXWindowService? = nil) {
+        persistSessionSnapshot()
+        sessionStore.freezeForShutdown()
         let records = parkedJournal.currentParkedRecords()
         for record in records {
+            let safeFrame = monitors.isEmpty
+                ? record.originalFrame
+                : ensureRectOnConnectedMonitors(record.originalFrame, preferredMonitor: activeMonitor())
             if let liveService {
-                liveService.restoreFrameSynchronously(record.originalFrame, windowId: record.windowId, pid: record.pid)
+                liveService.restoreFrameSynchronously(safeFrame, windowId: record.windowId, pid: record.pid)
             } else {
-                driver.applyFrame(record.originalFrame, to: record.windowId, pid: record.pid, isFinalSnap: true)
+                driver.applyFrame(safeFrame, to: record.windowId, pid: record.pid, isFinalSnap: true)
             }
         }
         for id in windows.keys {
@@ -182,46 +266,182 @@ public final class WorkspaceManager {
         parkedJournal.clear()
     }
 
+    /// Bug 6 fix: Runtime rescue action ("Unpark & Restore All Windows") pulls all parked/hidden-workspace
+    /// windows onto the current active workspace and tiles them cleanly WITHOUT freezing `sessionStore`.
+    public func rescueAllParkedWindows() {
+        let targetWs = currentActiveWorkspaceId()
+        let stale = parkedJournal.loadStaleRecords()
+        for record in stale where windows[record.windowId] == nil {
+            driver.applyFrame(record.originalFrame, to: record.windowId, pid: record.pid, isFinalSnap: true)
+        }
+
+        let allIds = Array(windows.keys)
+        for wid in allIds {
+            guard var win = windows[wid] else { continue }
+            if win.workspaceId != targetWs {
+                removeWindowFromWorkspaceTree(windowId: wid, workspaceId: win.workspaceId)
+                win.workspaceId = targetWs
+                win.isParked = false
+                windows[wid] = win
+                insertWindowIntoWorkspaceTree(windowId: wid, workspaceId: targetWs)
+            } else if win.isParked {
+                win.isParked = false
+                windows[wid] = win
+            }
+            parkedJournal.markUnparked(windowId: wid)
+        }
+
+        if var ws = workspaces[targetWs], ws.monocleMode != .off {
+            ws.monocleMode = .off
+            ws.monocleWindowId = nil
+            workspaces[targetWs] = ws
+        }
+        isScratchpadVisible = false
+        parkedJournal.clear()
+
+        relayoutAllVisibleWorkspaces(animated: true)
+        persistSessionSnapshot()
+        onStateChanged?()
+    }
+
     // MARK: - Window Discovery & Reconciliation
 
     public func reconcileWindows(_ discovered: [WindowMetadata]) {
-        guard !monitors.isEmpty else { return }
-        let discoveredMap = Dictionary(uniqueKeysWithValues: discovered.map { ($0.windowId, $0) })
+        reconcileWindows(WindowScanResult(windows: discovered))
+    }
 
-        // 1. Remove destroyed or newly-fullscreened unmanaged windows
+    public func reconcileWindows(_ scanResult: WindowScanResult) {
+        guard !monitors.isEmpty else { return }
+
+        // Bug 8 fix: Deduplicate incoming windows safely so duplicate CGWindowIDs never trap
+        var uniqueDiscovered: [WindowMetadata] = []
+        var discoveredMap: [UInt32: WindowMetadata] = [:]
+        for meta in scanResult.windows {
+            if discoveredMap[meta.windowId] == nil {
+                discoveredMap[meta.windowId] = meta
+                uniqueDiscovered.append(meta)
+            }
+        }
+
         let existingIds = Array(windows.keys)
         var structuralChange = false
+        var metadataChanged = false
+        var reopenedWindowToActivate: UInt32?
+        let isPostBootScan = didCompleteInitialWindowScan
 
+        // 1. Reconcile existing tracked windows
         for wid in existingIds {
+            guard var existingWin = windows[wid] else { continue }
+            let pid = existingWin.metadata.pid
+
             guard let freshMeta = discoveredMap[wid] else {
+                // Keep window & rescue record intact if the app or specific window timed out mid-scan
+                if scanResult.unresponsivePids.contains(pid) || scanResult.unresponsiveWindowIds.contains(wid) {
+                    continue
+                }
+                // Keep window & workspace assignment if currently minimized to the Dock
+                if scanResult.minimizedWindowIds.contains(wid) {
+                    if !existingWin.isMinimized {
+                        existingWin.isMinimized = true
+                        windows[wid] = existingWin
+                        if focusedWindowId == wid {
+                            focusedWindowId = preferredFocusWindow(in: currentActiveWorkspaceId())
+                        }
+                        structuralChange = true
+                    }
+                    continue
+                }
+                // Keep window & parked rescue journal if app is hidden via Cmd+H
+                if scanResult.hiddenPids.contains(pid) {
+                    if !existingWin.isAppHidden {
+                        existingWin.isAppHidden = true
+                        windows[wid] = existingWin
+                        if focusedWindowId == wid {
+                            focusedWindowId = preferredFocusWindow(in: currentActiveWorkspaceId())
+                        }
+                        structuralChange = true
+                    }
+                    continue
+                }
+
+                // Window was closed or minimized (in drivers that omit minimized windows)
                 removeWindowInternal(wid)
                 structuralChange = true
                 continue
             }
+
             let policy = WindowRuleMatcher.resolve(for: freshMeta, rules: config.windowRules)
             if policy.placement == .unmanaged {
                 removeWindowInternal(wid)
                 structuralChange = true
                 continue
             }
-            windows[wid]?.metadata = freshMeta
+
+            let wasHidden = existingWin.isAppHidden
+            let wasMinimized = existingWin.isMinimized
+            if existingWin.metadata.title != freshMeta.title || existingWin.metadata.appName != freshMeta.appName {
+                metadataChanged = true
+            }
+            existingWin.metadata = freshMeta
+            existingWin.isAppHidden = false
+            existingWin.isMinimized = false
+            windows[wid] = existingWin
+
+            if wasMinimized {
+                // User un-minimized this window -> follow them to its workspace if currently on another workspace!
+                reopenedWindowToActivate = wid
+                structuralChange = true
+            } else if wasHidden {
+                if !isWorkspaceVisible(existingWin.workspaceId) {
+                    parkSingleWindow(wid, on: activeMonitor(), forceReapplyOrigin: true)
+                }
+                structuralChange = true
+            }
         }
 
-        // 2. Insert newly discovered windows
-        for meta in discovered where windows[meta.windowId] == nil {
+        // 2. Insert newly discovered windows (honoring saved workspace session memory first, then window rules)
+        var pendingNewWindows: [(meta: WindowMetadata, claimed: WorkspaceSessionStore.ClaimedAssignment?, policy: ResolvedWindowPolicy)] = []
+        for meta in uniqueDiscovered where windows[meta.windowId] == nil {
             let policy = WindowRuleMatcher.resolve(for: meta, rules: config.windowRules)
             guard policy.placement != .unmanaged else { continue }
+            let claimed = sessionStore.claimSavedAssignmentWithSource(for: meta)
+            pendingNewWindows.append((meta, claimed, policy))
+        }
+
+        pendingNewWindows.sort { lhs, rhs in
+            (lhs.claimed?.assignment.orderIndex ?? Int.max) < (rhs.claimed?.assignment.orderIndex ?? Int.max)
+        }
+
+        let rememberedFocusedId = sessionStore.initialSnapshot?.focusedWindowId
+
+        for entry in pendingNewWindows {
+            let meta = entry.meta
+            let policy = entry.policy
+            let saved = entry.claimed?.assignment
+            let isRuntimeReopen = (entry.claimed?.isRuntimeReopen == true) && isPostBootScan
 
             let mon = monitorContaining(rect: meta.currentFrame) ?? activeMonitor()
             let defaultWs = activeWorkspaceByMonitor[mon.id] ?? 1
-            let assignedWs = policy.targetWorkspace ?? defaultWs
-
-            var floatRect = meta.currentFrame
-            if let explicitSize = policy.explicitSize {
-                floatRect.size = explicitSize
+            let assignedWs: Int
+            if let savedWs = saved?.workspaceId, (0...9).contains(savedWs) {
+                assignedWs = savedWs
+            } else {
+                assignedWs = policy.targetWorkspace ?? defaultWs
             }
-            if policy.shouldCenter || policy.placement == .floating {
-                if policy.shouldCenter {
+
+            let resolvedPlacement: WindowPlacementMode
+            if let savedPlacement = saved?.placement, savedPlacement != .unmanaged {
+                resolvedPlacement = savedPlacement
+            } else {
+                resolvedPlacement = policy.placement
+            }
+
+            var floatRect = saved?.floatingFrame ?? meta.currentFrame
+            if saved == nil {
+                if let explicitSize = policy.explicitSize {
+                    floatRect.size = explicitSize
+                }
+                if policy.shouldCenter && resolvedPlacement == .floating {
                     let usable = usableMonitorBounds(for: mon, fullBleed: false)
                     floatRect.origin = CGPoint(
                         x: round(usable.midX - floatRect.width * 0.5),
@@ -229,6 +449,7 @@ public final class WorkspaceManager {
                     )
                 }
             }
+            floatRect = ensureRectOnConnectedMonitors(floatRect, preferredMonitor: mon)
 
             let aspect = meta.currentFrame.height > 10
                 ? (meta.currentFrame.width / meta.currentFrame.height)
@@ -237,35 +458,77 @@ public final class WorkspaceManager {
             let managed = ManagedWindow(
                 metadata: meta,
                 workspaceId: assignedWs,
-                placement: policy.placement,
+                placement: resolvedPlacement,
                 targetFrame: floatRect,
                 floatingFrame: floatRect,
                 naturalAspectRatio: aspect,
-                isParked: false
+                isParked: false,
+                isAppHidden: false,
+                isMinimized: false
             )
             windows[meta.windowId] = managed
             insertWindowIntoWorkspaceTree(windowId: meta.windowId, workspaceId: assignedWs)
-            if focusedWindowId == nil || isWorkspaceVisible(assignedWs) {
-                focusedWindowId = meta.windowId
+
+            if isRuntimeReopen && !isWorkspaceVisible(assignedWs) {
+                // Reopened minimized/closed window from another workspace -> bring user to its workspace!
+                reopenedWindowToActivate = meta.windowId
+            } else if isWorkspaceVisible(assignedWs) {
+                if resolvedPlacement != .floating,
+                   var wsState = workspaces[assignedWs],
+                   wsState.monocleMode != .off,
+                   saved == nil {
+                    wsState.monocleWindowId = meta.windowId
+                    workspaces[assignedWs] = wsState
+                }
+
+                if rememberedFocusedId == meta.windowId || focusedWindowId == nil || saved == nil {
+                    focusedWindowId = meta.windowId
+                    workspaces[assignedWs]?.lastFocusedWindowId = meta.windowId
+                }
+            } else {
                 workspaces[assignedWs]?.lastFocusedWindowId = meta.windowId
+                parkSingleWindow(meta.windowId, on: mon)
             }
             structuralChange = true
         }
 
+        didCompleteInitialWindowScan = true
+
+        if let reopenWid = reopenedWindowToActivate {
+            relayoutAllVisibleWorkspaces(animated: true)
+            focusSpecificWindow(reopenWid)
+            persistSessionSnapshot()
+            return
+        }
+
         if structuralChange {
             relayoutAllVisibleWorkspaces(animated: true)
+            persistSessionSnapshot()
+            onStateChanged?()
+        } else if metadataChanged {
+            persistSessionSnapshot()
             onStateChanged?()
         }
     }
 
     public func handleExternalWindowActivated(windowId: UInt32, pid: Int32) {
-        if ProcessInfo.processInfo.systemUptime < suppressExternalFocusUntil {
+        let existingBeforeScan = windows[windowId]
+        let isReopeningOrUnknown = (existingBeforeScan == nil || existingBeforeScan?.isMinimized == true || existingBeforeScan?.isAppHidden == true)
+
+        if !isReopeningOrUnknown && ProcessInfo.processInfo.systemUptime < suppressExternalFocusUntil {
             return
         }
-        guard let win = windows[windowId] else {
-            // Might be a brand-new window; scan immediately
-            reconcileWindows(driver.scanManageableWindows())
+        if windows[windowId] == nil {
+            reconcileWindows(driver.scanWindowSnapshot())
+        }
+        guard var win = windows[windowId] else {
             return
+        }
+
+        if win.isAppHidden || win.isMinimized {
+            win.isAppHidden = false
+            win.isMinimized = false
+            windows[windowId] = win
         }
 
         focusedWindowId = windowId
@@ -278,7 +541,16 @@ public final class WorkspaceManager {
             return
         }
 
-        // Per Round 2 A1: External focus (Cmd+Tab / notification click) switches display to that window's workspace!
+        // Bug 3 fix: If external focus activates another tiled window on a monocle workspace, switch monocle stage to it
+        if win.placement != .floating,
+           var ws = workspaces[win.workspaceId],
+           ws.monocleMode != .off,
+           ws.monocleWindowId != windowId {
+            ws.monocleWindowId = windowId
+            workspaces[win.workspaceId] = ws
+            relayoutAllVisibleWorkspaces(animated: false)
+        }
+
         if !isWorkspaceVisible(win.workspaceId) {
             switchWorkspace(to: win.workspaceId)
         } else if let monId = monitorIdShowing(workspaceId: win.workspaceId) {
@@ -323,8 +595,7 @@ public final class WorkspaceManager {
                 driver.closeWindow(fid, pid: win.metadata.pid)
             }
         case .restoreParked:
-            restoreAllParkedWindowsOnExit()
-            relayoutAllVisibleWorkspaces(animated: false)
+            rescueAllParkedWindows()
         default:
             break
         }
@@ -332,34 +603,36 @@ public final class WorkspaceManager {
 
     public func switchWorkspace(to targetWs: Int) {
         guard (1...9).contains(targetWs), !monitors.isEmpty else { return }
-        let currentMonId = activeMonitor().id
+        let currentMon = activeMonitor()
+        let currentMonId = currentMon.id
         let currentWs = activeWorkspaceByMonitor[currentMonId] ?? 1
         if currentWs == targetWs { return }
 
         suppressExternalFocusUntil = ProcessInfo.processInfo.systemUptime + 0.25
 
-        // Hyprland multi-monitor rule: if another monitor currently displays `targetWs`, swap workspaces between them!
         if let otherMonId = monitorIdShowing(workspaceId: targetWs), otherMonId != currentMonId {
             activeWorkspaceByMonitor[otherMonId] = currentWs
             activeWorkspaceByMonitor[currentMonId] = targetWs
         } else {
             activeWorkspaceByMonitor[currentMonId] = targetWs
-            parkWorkspaceWindows(currentWs, on: activeMonitor())
+            parkWorkspaceWindows(currentWs, on: currentMon)
         }
+        recordLastKnownMonitorWorkspaces()
 
-        relayoutAllVisibleWorkspaces(animated: false) // 0ms instant workspace switch
+        relayoutAllVisibleWorkspaces(animated: false)
 
-        // Restore focus on target workspace
         if let nextFocus = preferredFocusWindow(in: targetWs) {
             focusWindowInternal(nextFocus, shouldWarp: config.input.cursorWarp)
         } else {
             focusedWindowId = nil
         }
+        persistSessionSnapshot()
         onStateChanged?()
     }
 
     public func moveFocusedWindow(toWorkspace targetWs: Int, followFocus: Bool) {
         guard (0...9).contains(targetWs),
+              !monitors.isEmpty,
               let fid = focusedWindowId,
               var win = windows[fid] else { return }
         let sourceWs = win.workspaceId
@@ -382,6 +655,14 @@ public final class WorkspaceManager {
         windows[fid] = win
         insertWindowIntoWorkspaceTree(windowId: fid, workspaceId: targetWs)
 
+        // Promote monocle target if moved onto a workspace currently in monocle mode
+        if win.placement != .floating,
+           var dstWs = workspaces[targetWs],
+           dstWs.monocleMode != .off {
+            dstWs.monocleWindowId = fid
+            workspaces[targetWs] = dstWs
+        }
+
         if targetWs == Self.scratchpadWorkspaceId {
             if !isScratchpadVisible {
                 parkSingleWindow(fid, on: activeMonitor())
@@ -391,28 +672,41 @@ public final class WorkspaceManager {
                 focusWindowInternal(next, shouldWarp: false)
             }
             relayoutAllVisibleWorkspaces(animated: true)
+        } else if let visibleTargetMonId = monitorIdShowing(workspaceId: targetWs) {
+            // Bug 5 fix: Target workspace is ALREADY visible on another monitor!
+            // Tile it directly onto that monitor without swapping workspaces between displays.
+            relayoutAllVisibleWorkspaces(animated: true)
+            if followFocus {
+                focusedMonitorId = visibleTargetMonId
+                focusWindowInternal(fid, shouldWarp: config.input.cursorWarp)
+            } else {
+                focusedWindowId = preferredFocusWindow(in: sourceWs)
+                if let next = focusedWindowId {
+                    focusWindowInternal(next, shouldWarp: false)
+                }
+            }
         } else if followFocus {
             switchWorkspace(to: targetWs)
             focusWindowInternal(fid, shouldWarp: config.input.cursorWarp)
         } else {
-            if !isWorkspaceVisible(targetWs) {
-                parkSingleWindow(fid, on: activeMonitor())
-            }
+            parkSingleWindow(fid, on: activeMonitor())
             focusedWindowId = preferredFocusWindow(in: sourceWs)
             if let next = focusedWindowId {
                 focusWindowInternal(next, shouldWarp: false)
             }
             relayoutAllVisibleWorkspaces(animated: true)
         }
+        persistSessionSnapshot()
         onStateChanged?()
     }
 
     public func toggleScratchpad() {
+        guard !monitors.isEmpty else { return }
         isScratchpadVisible.toggle()
         let scratchIds = workspaces[Self.scratchpadWorkspaceId]?.orderedWindowIds ?? []
         if isScratchpadVisible {
             relayoutAllVisibleWorkspaces(animated: true)
-            if let topScratch = scratchIds.last {
+            if let topScratch = scratchIds.last(where: { windows[$0]?.isHiddenOrMinimized == false }) {
                 focusWindowInternal(topScratch, shouldWarp: config.input.cursorWarp)
             }
         } else {
@@ -435,6 +729,10 @@ public final class WorkspaceManager {
             win.placement = .tiled
             windows[fid] = win
             insertWindowIntoWorkspaceTree(windowId: fid, workspaceId: wsId)
+            if var ws = workspaces[wsId], ws.monocleMode != .off {
+                ws.monocleWindowId = fid
+                workspaces[wsId] = ws
+            }
         } else {
             removeWindowFromWorkspaceTree(windowId: fid, workspaceId: wsId, keepInOrderList: true)
             win.placement = .floating
@@ -451,22 +749,33 @@ public final class WorkspaceManager {
             windows[fid] = win
         }
         relayoutAllVisibleWorkspaces(animated: true)
+        persistSessionSnapshot()
         onStateChanged?()
     }
 
     public func toggleMonocle(fullBleed: Bool) {
         let wsId = currentActiveWorkspaceId()
-        guard var ws = workspaces[wsId], let fid = focusedWindowId else { return }
+        guard var ws = workspaces[wsId], let fid = focusedWindowId, let fwin = windows[fid] else { return }
+        // Only non-floating windows act as the monocle backdrop
+        let targetMonoId: UInt32
+        if fwin.placement == .floating {
+            guard let fallbackTiled = ws.orderedWindowIds.last(where: { windows[$0]?.placement != .floating && windows[$0]?.isHiddenOrMinimized == false }) else {
+                return
+            }
+            targetMonoId = fallbackTiled
+        } else {
+            targetMonoId = fid
+        }
+
         let desiredMode: MonocleMode = fullBleed ? .fullBleed : .barVisible
-        if ws.monocleWindowId == fid && ws.monocleMode == desiredMode {
+        if ws.monocleWindowId == targetMonoId && ws.monocleMode == desiredMode {
             ws.monocleWindowId = nil
             ws.monocleMode = .off
         } else {
-            ws.monocleWindowId = fid
+            ws.monocleWindowId = targetMonoId
             ws.monocleMode = desiredMode
         }
         workspaces[wsId] = ws
-        // 0ms instant monocle per Round 4 A2
         relayoutAllVisibleWorkspaces(animated: false)
         onStateChanged?()
     }
@@ -475,8 +784,9 @@ public final class WorkspaceManager {
         let visibleRects = allVisibleWindowFrames()
         guard !visibleRects.isEmpty else { return }
         guard let currentFocus = focusedWindowId, visibleRects[currentFocus] != nil else {
-            if let first = visibleRects.keys.first {
+            if let first = visibleRects.keys.sorted().first {
                 focusWindowInternal(first, shouldWarp: config.input.cursorWarp)
+                onStateChanged?()
             }
             return
         }
@@ -484,8 +794,30 @@ public final class WorkspaceManager {
         if let targetId = DirectionalNavigator.neighbor(from: currentFocus, in: direction, candidates: visibleRects) {
             focusWindowInternal(targetId, shouldWarp: config.input.cursorWarp)
             onStateChanged?()
-        } else if let adjacentMon = neighborMonitor(from: focusedMonitorId, in: direction) {
-            // Focus empty adjacent monitor if no windows are on it yet
+            return
+        }
+
+        // In monocle mode on a single workspace, allow Left/Up and Right/Down to cycle through tiled windows on that workspace
+        if let fwin = windows[currentFocus],
+           let ws = workspaces[fwin.workspaceId],
+           ws.monocleMode != .off {
+            let cyclePool = ws.orderedWindowIds.filter {
+                guard let w = windows[$0] else { return false }
+                return !w.isHiddenOrMinimized && w.placement != .floating
+            }
+            if cyclePool.count > 1, let idx = cyclePool.firstIndex(of: currentFocus) {
+                // Only cycle internally if there isn't an adjacent monitor in that direction
+                if neighborMonitor(from: focusedMonitorId, in: direction) == nil {
+                    let step = (direction == .right || direction == .down) ? 1 : -1
+                    let nextId = cyclePool[(idx + step + cyclePool.count) % cyclePool.count]
+                    focusWindowInternal(nextId, shouldWarp: config.input.cursorWarp)
+                    onStateChanged?()
+                    return
+                }
+            }
+        }
+
+        if let adjacentMon = neighborMonitor(from: focusedMonitorId, in: direction) {
             focusedMonitorId = adjacentMon.id
             if let wsId = activeWorkspaceByMonitor[adjacentMon.id],
                let winId = preferredFocusWindow(in: wsId) {
@@ -512,19 +844,19 @@ public final class WorkspaceManager {
                     workspaces[wsId] = wsState
                 }
                 relayoutAllVisibleWorkspaces(animated: true)
+                persistSessionSnapshot()
                 onStateChanged?()
                 return
             } else {
-                // Cross-monitor directional move!
+                // Cross-monitor directional move (no workspace swap!)
                 moveFocusedWindow(toWorkspace: neighborWin.workspaceId, followFocus: true)
                 return
             }
         }
 
-        // Cross-monitor move onto an empty adjacent display
+        // Bug 5 fix: Cross-monitor move onto an empty adjacent display (do NOT pre-set focusedMonitorId before moving!)
         if let adjacentMon = neighborMonitor(from: focusedMonitorId, in: direction),
            let targetWs = activeWorkspaceByMonitor[adjacentMon.id] {
-            focusedMonitorId = adjacentMon.id
             moveFocusedWindow(toWorkspace: targetWs, followFocus: true)
         }
     }
@@ -540,10 +872,11 @@ public final class WorkspaceManager {
 
     public func adjustFocusedSplitRatio(delta: Double) {
         let wsId = currentActiveWorkspaceId()
-        guard let fid = focusedWindowId, let ws = workspaces[wsId] else { return }
+        guard let fid = focusedWindowId, var ws = workspaces[wsId] else { return }
         switch ws.layoutKind {
         case .dwindle:
-            workspaces[wsId]?.dwindleTree = ws.dwindleTree?.adjustingRatio(around: fid, delta: delta)
+            ws.dwindleTree = ws.dwindleTree?.adjustingRatio(around: fid, delta: delta)
+            workspaces[wsId] = ws
         case .master:
             config.master.mfact = min(max(config.master.mfact + delta, 0.2), 0.8)
         }
@@ -553,9 +886,50 @@ public final class WorkspaceManager {
 
     public func setActiveWorkspaceLayout(_ kind: LayoutKind) {
         let wsId = currentActiveWorkspaceId()
+        explicitWorkspaceLayouts.insert(wsId)
         workspaces[wsId]?.layoutKind = kind
         relayoutAllVisibleWorkspaces(animated: true)
+        persistSessionSnapshot()
         onStateChanged?()
+    }
+
+    public func persistSessionSnapshot() {
+        guard !windows.isEmpty else { return }
+        var monitorNameBindings: [String: Int] = [:]
+        for mon in monitors {
+            if let ws = activeWorkspaceByMonitor[mon.id] {
+                monitorNameBindings[mon.name] = ws
+            }
+        }
+        var layouts: [Int: LayoutKind] = [:]
+        for (wsId, wsState) in workspaces {
+            layouts[wsId] = wsState.layoutKind
+        }
+
+        var savedList: [SavedWindowAssignment] = []
+        for wsId in 0...9 {
+            let ordered = workspaces[wsId]?.orderedWindowIds ?? []
+            for (idx, wid) in ordered.enumerated() {
+                guard let win = windows[wid] else { continue }
+                savedList.append(SavedWindowAssignment(
+                    windowId: wid,
+                    bundleId: win.metadata.bundleId,
+                    appName: win.metadata.appName,
+                    rawTitle: win.metadata.title,
+                    workspaceId: win.workspaceId,
+                    placement: win.placement,
+                    floatingFrame: win.floatingFrame,
+                    orderIndex: idx
+                ))
+            }
+        }
+
+        sessionStore.save(WorkspaceSessionSnapshot(
+            activeWorkspaceByMonitorName: monitorNameBindings,
+            workspaceLayouts: layouts,
+            focusedWindowId: focusedWindowId,
+            windows: savedList
+        ))
     }
 
     // MARK: - Mouse Focus & Interactive Drag (`Left-Opt + LMB / RMB`)
@@ -581,6 +955,7 @@ public final class WorkspaceManager {
             lastMouseQuartz: quartzPoint,
             initialWindowFrame: win.targetFrame
         )
+        onStateChanged?()
     }
 
     public func updateMouseDrag(at quartzPoint: CGPoint) {
@@ -602,6 +977,7 @@ public final class WorkspaceManager {
             windows[session.windowId] = win
             animator.cancel(windowId: session.windowId)
             driver.applyFrame(moved, to: session.windowId, pid: win.metadata.pid, isFinalSnap: false)
+            onStateChanged?()
 
         case (.resizeWindow, .floating):
             var resized = session.initialWindowFrame
@@ -612,9 +988,9 @@ public final class WorkspaceManager {
             windows[session.windowId] = win
             animator.cancel(windowId: session.windowId)
             driver.applyFrame(resized, to: session.windowId, pid: win.metadata.pid, isFinalSnap: false)
+            onStateChanged?()
 
         case (.moveWindow, .tiled):
-            // Swap tiled node live when cursor enters another tiled window's rect
             if let overId = hitTestVisibleWindow(at: quartzPoint),
                overId != session.windowId,
                let overWin = windows[overId],
@@ -630,6 +1006,7 @@ public final class WorkspaceManager {
                     workspaces[wsId] = wsState
                 }
                 relayoutAllVisibleWorkspaces(animated: true)
+                onStateChanged?()
             }
 
         case (.resizeWindow, .tiled):
@@ -658,6 +1035,7 @@ public final class WorkspaceManager {
                 workspaces[wsId] = wsState
             }
             relayoutAllVisibleWorkspaces(animated: false)
+            onStateChanged?()
 
         default:
             break
@@ -669,66 +1047,96 @@ public final class WorkspaceManager {
             driver.applyFrame(win.targetFrame, to: session.windowId, pid: win.metadata.pid, isFinalSnap: true)
         }
         dragSession = nil
+        persistSessionSnapshot()
         onStateChanged?()
     }
 
     // MARK: - 120 Hz Display Frame Step
 
-    /// Called by the 120 Hz display link tick to advance bezier window animations and return live frames for Metal border rendering.
     public func tickAnimations(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> (
         activeWindowFrame: CGRect?,
-        inactiveTiledFrames: [CGRect]
+        activeIsFloating: Bool,
+        inactiveTiledFrames: [CGRect],
+        floatingOccluderFrames: [CGRect]
     ) {
         let (interpolated, completed) = animator.step(at: now)
         for (wid, rect) in interpolated {
-            if let win = windows[wid], !win.isParked {
+            if let win = windows[wid], !win.isParked && !win.isHiddenOrMinimized {
                 driver.applyFrame(rect, to: wid, pid: win.metadata.pid, isFinalSnap: false)
             }
         }
         for (wid, rect) in completed {
-            if let win = windows[wid], !win.isParked {
+            if let win = windows[wid], !win.isParked && !win.isHiddenOrMinimized {
                 driver.applyFrame(rect, to: wid, pid: win.metadata.pid, isFinalSnap: true)
             }
         }
 
         var activeFrame: CGRect?
+        var activeFloats = false
         var inactiveFrames: [CGRect] = []
+        var floatingOccluders: [CGRect] = []
 
-        for (wid, win) in windows where !win.isParked && isWindowCurrentlyVisible(win) {
+        for (wid, win) in windows where !win.isParked && !win.isHiddenOrMinimized && isWindowCurrentlyVisible(win) {
             let liveRect = interpolated[wid] ?? win.targetFrame
+            if win.placement == .floating {
+                floatingOccluders.append(liveRect)
+            }
             if wid == focusedWindowId {
                 activeFrame = liveRect
+                activeFloats = (win.placement == .floating)
             } else if win.placement != .floating {
                 inactiveFrames.append(liveRect)
             }
         }
-        return (activeFrame, inactiveFrames)
+        return (activeFrame, activeFloats, inactiveFrames, floatingOccluders)
     }
 
     // MARK: - Layout & Parking Implementation
 
     public func relayoutAllVisibleWorkspaces(animated: Bool) {
+        guard !monitors.isEmpty else { return }
         let now = ProcessInfo.processInfo.systemUptime
 
         for monitor in monitors {
             guard let wsId = activeWorkspaceByMonitor[monitor.id],
-                  let ws = workspaces[wsId] else { continue }
+                  var ws = workspaces[wsId] else { continue }
 
-            // Monocle short-circuit
-            if ws.monocleMode != .off,
-               let monoId = ws.monocleWindowId,
-               let monoWin = windows[monoId],
-               monoWin.workspaceId == wsId {
-                let fullBleed = (ws.monocleMode == .fullBleed)
-                let monoBounds = usableMonitorBounds(for: monitor, fullBleed: fullBleed)
-                let inset = fullBleed ? 0.0 : CGFloat(config.general.gapsOut)
-                let target = monoBounds.insetBy(dx: inset, dy: inset).integral
-                commitWindowTarget(windowId: monoId, target: target, animated: animated, now: now)
-                // Park other windows on this monocle workspace cleanly so nothing peeks behind transparent terminals
-                for otherId in ws.orderedWindowIds where otherId != monoId {
-                    parkSingleWindow(otherId, on: monitor)
+            // Monocle mode handling (Bug 3 fix: floating dialogs stay visible on top; invalid monocle target auto-recovers)
+            if ws.monocleMode != .off {
+                var validMonoId = ws.monocleWindowId
+                if let mid = validMonoId,
+                   (windows[mid] == nil || windows[mid]?.workspaceId != wsId || windows[mid]?.isHiddenOrMinimized == true || windows[mid]?.placement == .floating) {
+                    validMonoId = ws.orderedWindowIds.last(where: {
+                        guard let w = windows[$0] else { return false }
+                        return !w.isHiddenOrMinimized && w.placement != .floating
+                    })
+                    ws.monocleWindowId = validMonoId
+                    if validMonoId == nil {
+                        ws.monocleMode = .off
+                    }
+                    workspaces[wsId] = ws
                 }
-                continue
+
+                if let monoId = validMonoId, ws.monocleMode != .off {
+                    let fullBleed = (ws.monocleMode == .fullBleed)
+                    let monoBounds = usableMonitorBounds(for: monitor, fullBleed: fullBleed)
+                    let inset = fullBleed ? 0.0 : CGFloat(config.general.gapsOut)
+                    let target = monoBounds.insetBy(dx: inset, dy: inset).integral
+                    commitWindowTarget(windowId: monoId, target: target, animated: animated, now: now)
+
+                    for otherId in ws.orderedWindowIds where otherId != monoId {
+                        guard var otherWin = windows[otherId], !otherWin.isHiddenOrMinimized else { continue }
+                        if otherWin.placement == .floating {
+                            let safeFloat = ensureRectOnConnectedMonitors(otherWin.floatingFrame, preferredMonitor: monitor)
+                            otherWin.floatingFrame = safeFloat
+                            windows[otherId] = otherWin
+                            commitWindowTarget(windowId: otherId, target: safeFloat, animated: animated, now: now)
+                        } else {
+                            parkSingleWindow(otherId, on: monitor)
+                        }
+                    }
+                    continue
+                }
             }
 
             let usable = usableMonitorBounds(for: monitor, fullBleed: false)
@@ -736,23 +1144,34 @@ public final class WorkspaceManager {
             var sideDocks: [SideDockItem] = []
 
             for wid in ws.orderedWindowIds {
-                guard let win = windows[wid] else { continue }
+                guard var win = windows[wid], !win.isHiddenOrMinimized else { continue }
                 switch win.placement {
                 case .tiled:
                     tiledIds.append(wid)
                 case .sideDock(let dir):
                     sideDocks.append(SideDockItem(windowId: wid, side: dir, aspectRatio: win.naturalAspectRatio))
                 case .floating:
-                    commitWindowTarget(windowId: wid, target: win.floatingFrame, animated: animated, now: now)
+                    let safeFloat = ensureRectOnConnectedMonitors(win.floatingFrame, preferredMonitor: monitor)
+                    win.floatingFrame = safeFloat
+                    windows[wid] = win
+                    commitWindowTarget(windowId: wid, target: safeFloat, animated: animated, now: now)
                 case .unmanaged:
                     break
+                }
+            }
+
+            // Build active dwindle subtree omitting temporarily Cmd+H hidden apps
+            var activeTree = ws.dwindleTree
+            if let root = activeTree {
+                for id in root.allWindowIds where !tiledIds.contains(id) {
+                    activeTree = activeTree?.removing(id)
                 }
             }
 
             let solved = LayoutSolver.solveWorkspace(
                 usableBounds: usable,
                 layoutKind: ws.layoutKind,
-                dwindleRoot: ws.dwindleTree,
+                dwindleRoot: activeTree,
                 orderedTiledIds: tiledIds,
                 sideDockItems: sideDocks,
                 config: config
@@ -763,11 +1182,14 @@ public final class WorkspaceManager {
             }
         }
 
-        // Scratchpad floating windows if visible
         if isScratchpadVisible, let scratchWs = workspaces[Self.scratchpadWorkspaceId] {
+            let mon = activeMonitor()
             for wid in scratchWs.orderedWindowIds {
-                if let win = windows[wid] {
-                    commitWindowTarget(windowId: wid, target: win.floatingFrame, animated: animated, now: now)
+                if var win = windows[wid], !win.isHiddenOrMinimized {
+                    let safeFloat = ensureRectOnConnectedMonitors(win.floatingFrame, preferredMonitor: mon)
+                    win.floatingFrame = safeFloat
+                    windows[wid] = win
+                    commitWindowTarget(windowId: wid, target: safeFloat, animated: animated, now: now)
                 }
             }
         }
@@ -782,9 +1204,13 @@ public final class WorkspaceManager {
         windows[windowId] = win
         parkedJournal.markUnparked(windowId: windowId)
 
-        if animated && !wasParked && !previousFrame.equalTo(target) {
-            animator.animate(windowId: windowId, from: previousFrame, to: target, now: now, config: config)
-        } else {
+        // Bug 2 fix: Only defer to `animator` when `animator.animate(...)` actually starts a non-zero track!
+        let startedTrack = animated
+            && !wasParked
+            && !previousFrame.equalTo(target)
+            && animator.animate(windowId: windowId, from: previousFrame, to: target, now: now, config: config)
+
+        if !startedTrack {
             animator.cancel(windowId: windowId)
             driver.applyFrame(target, to: windowId, pid: win.metadata.pid, isFinalSnap: true)
         }
@@ -797,18 +1223,23 @@ public final class WorkspaceManager {
         }
     }
 
-    private func parkSingleWindow(_ windowId: UInt32, on monitor: MonitorDescriptor) {
+    private func parkSingleWindow(_ windowId: UInt32, on monitor: MonitorDescriptor, forceReapplyOrigin: Bool = false) {
         guard var win = windows[windowId] else { return }
         animator.cancel(windowId: windowId)
         let parkOrigin = CGPoint(x: monitor.frame.maxX - 1.0, y: monitor.frame.maxY - 1.0)
-        if !win.isParked {
+        if !win.isParked || forceReapplyOrigin {
+            let rawOriginal = parkedJournal.parkedRecord(for: windowId)?.originalFrame ?? win.targetFrame
+            let safeOriginal = monitors.isEmpty
+                ? rawOriginal
+                : ensureRectOnConnectedMonitors(rawOriginal, preferredMonitor: monitor)
+            win.targetFrame = safeOriginal
             win.isParked = true
             windows[windowId] = win
             parkedJournal.recordParked(ParkedWindowRecord(
                 windowId: windowId,
                 pid: win.metadata.pid,
                 workspaceId: win.workspaceId,
-                originalFrame: win.targetFrame,
+                originalFrame: safeOriginal,
                 parkedOrigin: parkOrigin
             ))
         }
@@ -847,8 +1278,13 @@ public final class WorkspaceManager {
         }
         ws.dwindleTree = ws.dwindleTree?.removing(windowId)
         if ws.monocleWindowId == windowId {
-            ws.monocleWindowId = nil
-            ws.monocleMode = .off
+            ws.monocleWindowId = ws.orderedWindowIds.last(where: {
+                guard let w = windows[$0] else { return false }
+                return !w.isHiddenOrMinimized && w.placement != .floating
+            })
+            if ws.monocleWindowId == nil {
+                ws.monocleMode = .off
+            }
         }
         if ws.lastFocusedWindowId == windowId {
             ws.lastFocusedWindowId = ws.orderedWindowIds.last
@@ -858,6 +1294,20 @@ public final class WorkspaceManager {
 
     private func removeWindowInternal(_ windowId: UInt32) {
         animator.cancel(windowId: windowId)
+        if let win = windows[windowId] {
+            // Remember assignment in runtime session cache in case the window was only transiently hidden
+            let idx = workspaces[win.workspaceId]?.orderedWindowIds.firstIndex(of: windowId) ?? 0
+            sessionStore.rememberRuntimeWindow(SavedWindowAssignment(
+                windowId: windowId,
+                bundleId: win.metadata.bundleId,
+                appName: win.metadata.appName,
+                rawTitle: win.metadata.title,
+                workspaceId: win.workspaceId,
+                placement: win.placement,
+                floatingFrame: win.floatingFrame,
+                orderIndex: idx
+            ))
+        }
         parkedJournal.markUnparked(windowId: windowId)
         guard let win = windows.removeValue(forKey: windowId) else { return }
         removeWindowFromWorkspaceTree(windowId: windowId, workspaceId: win.workspaceId)
@@ -867,14 +1317,26 @@ public final class WorkspaceManager {
     }
 
     private func focusWindowInternal(_ windowId: UInt32, shouldWarp: Bool) {
-        guard let win = windows[windowId] else { return }
+        guard let win = windows[windowId], !win.isHiddenOrMinimized else { return }
         focusedWindowId = windowId
         workspaces[win.workspaceId]?.lastFocusedWindowId = windowId
+
+        // Bug 3 fix: Focusing a non-floating window on a monocle workspace promotes it onto the monocle stage
+        if win.placement != .floating,
+           var ws = workspaces[win.workspaceId],
+           ws.monocleMode != .off,
+           ws.monocleWindowId != windowId {
+            ws.monocleWindowId = windowId
+            workspaces[win.workspaceId] = ws
+            relayoutAllVisibleWorkspaces(animated: false)
+        }
+
         if let monId = monitorIdShowing(workspaceId: win.workspaceId) {
             focusedMonitorId = monId
         }
         suppressExternalFocusUntil = ProcessInfo.processInfo.systemUptime + 0.20
-        let center = shouldWarp ? CGPoint(x: win.targetFrame.midX, y: win.targetFrame.midY) : nil
+        let targetFrame = windows[windowId]?.targetFrame ?? win.targetFrame
+        let center = shouldWarp ? CGPoint(x: targetFrame.midX, y: targetFrame.midY) : nil
         driver.focusWindow(windowId, pid: win.metadata.pid, warpCursorTo: center)
     }
 
@@ -904,11 +1366,13 @@ public final class WorkspaceManager {
     }
 
     public func currentActiveWorkspaceId() -> Int {
-        activeWorkspaceByMonitor[activeMonitor().id] ?? 1
+        guard !monitors.isEmpty else { return 1 }
+        return activeWorkspaceByMonitor[activeMonitor().id] ?? 1
     }
 
+    /// Bug 7 fix: Safe monitor lookup that never force-indexes `monitors[0]` when `monitors` is empty.
     public func activeMonitor() -> MonitorDescriptor {
-        monitors.first(where: { $0.id == focusedMonitorId }) ?? monitors[0]
+        monitors.first(where: { $0.id == focusedMonitorId }) ?? monitors.first ?? Self.fallbackMonitor
     }
 
     public func monitorIdShowing(workspaceId: Int) -> UInt32? {
@@ -921,11 +1385,43 @@ public final class WorkspaceManager {
     }
 
     private func isWindowCurrentlyVisible(_ win: ManagedWindow) -> Bool {
-        guard isWorkspaceVisible(win.workspaceId) else { return false }
+        guard !win.isHiddenOrMinimized, isWorkspaceVisible(win.workspaceId) else { return false }
         if let ws = workspaces[win.workspaceId], ws.monocleMode != .off, let monoId = ws.monocleWindowId {
-            return win.metadata.windowId == monoId
+            return win.placement == .floating || win.metadata.windowId == monoId
         }
         return true
+    }
+
+    private func recordLastKnownMonitorWorkspaces() {
+        for mon in monitors {
+            if let ws = activeWorkspaceByMonitor[mon.id] {
+                lastKnownWorkspaceByMonitorId[mon.id] = ws
+                lastKnownWorkspaceByMonitorName[mon.name] = ws
+            }
+        }
+    }
+
+    /// Ensures `rect` lies visibly on a connected monitor; if its center/body was on an unplugged display,
+    /// clamps and remaps `rect` onto `preferredMonitor`'s usable bounds so windows never restore or float off-screen.
+    public func ensureRectOnConnectedMonitors(_ rect: CGRect, preferredMonitor: MonitorDescriptor) -> CGRect {
+        guard !monitors.isEmpty else { return rect }
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        for mon in monitors {
+            if mon.frame.contains(center) {
+                let overlap = rect.intersection(mon.frame)
+                if !overlap.isNull && overlap.width >= min(80, rect.width) && overlap.height >= min(60, rect.height) {
+                    return rect
+                }
+            }
+        }
+        let usable = usableMonitorBounds(for: preferredMonitor, fullBleed: false)
+        let insetUsable = usable.insetBy(dx: CGFloat(config.general.gapsOut), dy: CGFloat(config.general.gapsOut))
+        let bounds = (insetUsable.width >= 120 && insetUsable.height >= 100) ? insetUsable : usable
+        let w = min(max(rect.width, 120), bounds.width)
+        let h = min(max(rect.height, 90), bounds.height)
+        let x = min(max(rect.minX, bounds.minX), max(bounds.minX, bounds.maxX - w))
+        let y = min(max(rect.minY, bounds.minY), max(bounds.minY, bounds.maxY - h))
+        return CGRect(x: round(x), y: round(y), width: round(w), height: round(h))
     }
 
     private func monitorShowingOrActive(for workspaceId: Int) -> MonitorDescriptor {
@@ -952,26 +1448,33 @@ public final class WorkspaceManager {
 
     private func preferredFocusWindow(in workspaceId: Int) -> UInt32? {
         guard let ws = workspaces[workspaceId] else { return nil }
-        if let last = ws.lastFocusedWindowId, windows[last] != nil {
+        if ws.monocleMode != .off, let monoId = ws.monocleWindowId,
+           let w = windows[monoId], !w.isHiddenOrMinimized {
+            return monoId
+        }
+        if let last = ws.lastFocusedWindowId,
+           let w = windows[last], !w.isHiddenOrMinimized, isWindowCurrentlyVisible(w) {
             return last
         }
-        return ws.orderedWindowIds.last(where: { windows[$0] != nil })
+        return ws.orderedWindowIds.last(where: {
+            guard let w = windows[$0] else { return false }
+            return !w.isHiddenOrMinimized && (ws.monocleMode == .off || w.placement == .floating || $0 == ws.monocleWindowId)
+        })
     }
 
     private func allVisibleWindowFrames() -> [UInt32: CGRect] {
         var out: [UInt32: CGRect] = [:]
-        for (wid, win) in windows where !win.isParked && isWindowCurrentlyVisible(win) {
+        for (wid, win) in windows where !win.isParked && !win.isHiddenOrMinimized && isWindowCurrentlyVisible(win) {
             out[wid] = win.targetFrame
         }
         return out
     }
 
     private func hitTestVisibleWindow(at quartzPoint: CGPoint) -> UInt32? {
-        // Check floating/scratchpad windows first, then tiled
-        for (_, win) in windows where win.placement == .floating && !win.isParked && isWindowCurrentlyVisible(win) {
+        for (_, win) in windows where win.placement == .floating && !win.isParked && !win.isHiddenOrMinimized && isWindowCurrentlyVisible(win) {
             if win.targetFrame.contains(quartzPoint) { return win.metadata.windowId }
         }
-        for (_, win) in windows where win.placement != .floating && !win.isParked && isWindowCurrentlyVisible(win) {
+        for (_, win) in windows where win.placement != .floating && !win.isParked && !win.isHiddenOrMinimized && isWindowCurrentlyVisible(win) {
             if win.targetFrame.contains(quartzPoint) { return win.metadata.windowId }
         }
         return nil
@@ -996,9 +1499,10 @@ public final class WorkspaceManager {
     }
 
     public func workspaceDTOs() -> [WorkspaceInfoDTO] {
-        (1...9).compactMap { wsId in
+        let fallbackMonId = monitors.first(where: { $0.id == focusedMonitorId })?.id ?? monitors.first?.id ?? 0
+        return (1...9).compactMap { wsId in
             guard let ws = workspaces[wsId] else { return nil }
-            let monId = monitorIdShowing(workspaceId: wsId) ?? activeMonitor().id
+            let monId = monitorIdShowing(workspaceId: wsId) ?? fallbackMonId
             return WorkspaceInfoDTO(
                 id: wsId,
                 monitorId: monId,

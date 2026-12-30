@@ -86,23 +86,31 @@ public final class UnixSocketServer {
                 }
             }
             if clientFD < 0 { break }
-            // On BSD/macOS, accepted sockets inherit O_NONBLOCK from serverFD; restore blocking mode + SO_NOSIGPIPE
+            // On BSD/macOS, accepted sockets inherit O_NONBLOCK from serverFD; restore blocking mode + timeouts + SO_NOSIGPIPE
             let cFlags = fcntl(clientFD, F_GETFL, 0)
             if cFlags >= 0 {
                 _ = fcntl(clientFD, F_SETFL, cFlags & ~O_NONBLOCK)
             }
             var noSigPipe: Int32 = 1
             _ = setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-            handleClient(fd: clientFD)
+            var timeout = timeval(tv_sec: 1, tv_usec: 500_000)
+            _ = setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+            _ = setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+
+            // Handle each client connection concurrently so a stalled socket never blocks other hypermacctl calls
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                self?.handleClient(fd: clientFD)
+            }
         }
     }
 
     private func handleClient(fd: Int32) {
         defer { close(fd) }
 
-        var buffer = [UInt8](repeating: 0, count: 65536)
+        let maxPayloadBytes = 65536
+        var buffer = [UInt8](repeating: 0, count: 8192)
         var collected = Data()
-        while true {
+        while collected.count < maxPayloadBytes {
             let n = read(fd, &buffer, buffer.count)
             if n > 0 {
                 collected.append(buffer, count: n)

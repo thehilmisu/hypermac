@@ -34,6 +34,9 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
         try? HyprlangParser.ensureDefaultConfigExists()
         loadConfiguration(isInitialBoot: true)
 
+        // Populate connected monitor descriptors early so `hypermacctl monitors / workspaces` works even pre-Accessibility
+        workspaceManager.updateMonitors(collectMonitorDescriptors())
+
         // 2. Start Unix domain socket IPC immediately so `hypermacctl` always responds
         let server = UnixSocketServer { [weak self] request in
             guard let self else {
@@ -70,16 +73,14 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
     }
 
     private func activateCompositorEngine() {
-        // Recover any leftover parked windows from a previous crash before taking over
         workspaceManager.recoverStaleParkedWindowsIfNeeded(liveService: axService)
-
-        // Auto-hide macOS Menu Bar & Dock if configured
         chromeAutohide.activateAutoHideIfEnabled(config.bar.autoHideSystemChrome)
 
-        // Wire workspace callbacks
+        // Wire workspace state updates -> Top Bar + demand-driven Metal border redraw
         workspaceManager.onStateChanged = { [weak self] in
             guard let self else { return }
             self.topBarController.updateWorkspaceState(from: self.workspaceManager)
+            self.metalCoordinator.requestRender()
         }
 
         // Wire Top Bar interactions
@@ -101,25 +102,30 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
             self?.workspaceManager.focusSpecificWindow(wid)
         }
 
-        // Wire AX window observer notifications
+        // Wire off-main-thread AX window scans so slow/beachballing apps never block typing or UI
         axService.onWindowsChanged = { [weak self] in
             guard let self else { return }
-            self.workspaceManager.reconcileWindows(self.axService.scanManageableWindows())
+            self.axService.requestAsyncScan(debounceMs: 25) { [weak self] snapshot in
+                self?.workspaceManager.reconcileWindows(snapshot)
+            }
         }
         axService.onExternalWindowFocused = { [weak self] wid, pid in
             self?.workspaceManager.handleExternalWindowActivated(windowId: wid, pid: pid)
         }
         axService.startObservingWorkspaceNotifications()
 
-        // Wire 120 Hz Metal border overlay in lockstep with WorkspaceManager's bezier tick
+        // Wire demand-driven Metal border overlay in lockstep with WorkspaceManager's bezier tick
         metalCoordinator.frameProvider = { [weak self] now in
             guard let self else {
-                return (nil, [], .withOmarchyDefaults(), false)
+                return (nil, false, [], [], OmarchyTheme.tokyoNight.background, .withOmarchyDefaults(), false)
             }
             let frames = self.workspaceManager.tickAnimations(now: now)
             return (
                 activeFrame: frames.activeWindowFrame,
+                activeIsFloating: frames.activeIsFloating,
                 inactiveFrames: frames.inactiveTiledFrames,
+                floatingOccluders: frames.floatingOccluderFrames,
+                themeBackground: self.themeManager.currentTheme.background,
                 config: self.config,
                 isAnimating: self.workspaceManager.animator.hasActiveAnimations
             )
@@ -135,7 +141,7 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
             self?.refreshConnectedMonitors()
         }
 
-        // Wire global CGEventTap (Left-Option $mainMod + mouse drag + top-edge reveal yield)
+        // Wire dedicated real-time CGEventTap thread
         inputTap.onActionDispatched = { [weak self] action in
             self?.executeAction(action)
         }
@@ -171,16 +177,21 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
         watcher.start()
         self.configWatcher = watcher
 
-        // Initial window scan & lightweight safety reconciliation every 2.5s (catches apps that omit AXWindowCreated)
-        workspaceManager.reconcileWindows(axService.scanManageableWindows())
-        topBarController.updateWorkspaceState(from: workspaceManager)
-
-        periodicWindowScanTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
+        // Initial async window scan & lightweight background safety reconciliation every 5.0s
+        axService.requestAsyncScan(debounceMs: 0) { [weak self] snapshot in
             guard let self else { return }
-            self.workspaceManager.reconcileWindows(self.axService.scanManageableWindows())
+            self.workspaceManager.reconcileWindows(snapshot)
+            self.topBarController.updateWorkspaceState(from: self.workspaceManager)
+            self.metalCoordinator.requestRender()
         }
 
-        // Run exec-once commands on initial startup
+        periodicWindowScanTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            self.axService.requestAsyncScan(debounceMs: 0) { [weak self] snapshot in
+                self?.workspaceManager.reconcileWindows(snapshot)
+            }
+        }
+
         if !didRunExecOnce {
             didRunExecOnce = true
             for cmd in config.execOnce {
@@ -188,7 +199,6 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
             }
         }
 
-        // Non-blocking toast if Stage Manager or Rectangle is active
         let conflicts = ToastHUDController.detectEnvironmentConflicts()
         if !conflicts.isEmpty {
             toastController.showToast(
@@ -200,7 +210,7 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func refreshConnectedMonitors() {
+    private func collectMonitorDescriptors() -> [MonitorDescriptor] {
         let primaryH = ScreenCoordinateConverter.primaryDisplayHeight()
         var descriptors: [MonitorDescriptor] = []
 
@@ -218,8 +228,13 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
                 notchSafeTopInset: topInset
             ))
         }
+        return descriptors
+    }
 
+    private func refreshConnectedMonitors() {
+        let descriptors = collectMonitorDescriptors()
         workspaceManager.updateMonitors(descriptors)
+        inputTap.updateMonitors(descriptors)
         topBarController.syncScreens(config: config)
         topBarController.updateWorkspaceState(from: workspaceManager)
         metalCoordinator.rebuildDisplayOverlays()
@@ -233,6 +248,12 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
         self.config = result.config
 
         if let theme = OmarchyTheme.named(config.theme.activeThemeId) {
+            if !config.general.hasCustomActiveBorder {
+                config.general.activeBorder = theme.activeBorder
+            }
+            if !config.general.hasCustomInactiveBorder {
+                config.general.inactiveBorder = theme.inactiveBorder
+            }
             themeManager.applyTheme(theme, syncConfig: config.theme, applyToSystem: true)
         }
 
@@ -242,6 +263,7 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
             workspaceManager.applyConfig(config)
             topBarController.syncScreens(config: config)
             topBarController.updateWorkspaceState(from: workspaceManager)
+            metalCoordinator.requestRender()
         }
 
         if !result.diagnostics.isEmpty {
@@ -267,6 +289,9 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
         case .terminal:
             paletteController.dismissAll()
             TerminalResolver.launchTerminal(preferredSpec: config.preferredTerminal)
+        case .finder:
+            paletteController.dismissAll()
+            TerminalResolver.openFinderWindow()
         case .exec(let cmd):
             paletteController.dismissAll()
             TerminalResolver.execShellCommand(cmd)
@@ -287,17 +312,28 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func persistConfigSetting(section: String, key: String, value: String) {
+        if ConfigFileUpdater.updateSectionKey(section: section, key: key, value: value) {
+            configWatcher?.recordSelfWrite()
+        }
+    }
+
     private func applyNamedOmarchyTheme(_ query: String) {
         guard let theme = OmarchyTheme.named(query) else {
             toastController.showToast(title: "Unknown Theme", message: "No Omarchy theme matching '\(query)'", isError: true)
             return
         }
         config.theme.activeThemeId = theme.id
-        config.general.activeBorder = theme.activeBorder
-        config.general.inactiveBorder = theme.inactiveBorder
+        if !config.general.hasCustomActiveBorder {
+            config.general.activeBorder = theme.activeBorder
+        }
+        if !config.general.hasCustomInactiveBorder {
+            config.general.inactiveBorder = theme.inactiveBorder
+        }
         themeManager.applyTheme(theme, syncConfig: config.theme, applyToSystem: true)
         workspaceManager.applyConfig(config)
-        persistThemeChoiceInConfigFile(themeId: theme.id)
+        metalCoordinator.requestRender()
+        persistConfigSetting(section: "theme", key: "name", value: theme.id)
         toastController.showToast(
             title: "Theme → \(theme.displayName)",
             message: "Updated bar, Metal borders, wallpaper & app hooks",
@@ -309,39 +345,21 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
     private func cycleNextOmarchyTheme() {
         let next = themeManager.cycleNextTheme(syncConfig: config.theme, applyToSystem: true)
         config.theme.activeThemeId = next.id
-        config.general.activeBorder = next.activeBorder
-        config.general.inactiveBorder = next.inactiveBorder
+        if !config.general.hasCustomActiveBorder {
+            config.general.activeBorder = next.activeBorder
+        }
+        if !config.general.hasCustomInactiveBorder {
+            config.general.inactiveBorder = next.inactiveBorder
+        }
         workspaceManager.applyConfig(config)
-        persistThemeChoiceInConfigFile(themeId: next.id)
+        metalCoordinator.requestRender()
+        persistConfigSetting(section: "theme", key: "name", value: next.id)
         toastController.showToast(
             title: "Theme → \(next.displayName)",
             message: "Updated bar, Metal borders, wallpaper & app hooks",
             isError: false,
             duration: 2.2
         )
-    }
-
-    private func persistThemeChoiceInConfigFile(themeId: String) {
-        let url = HyprlangParser.defaultConfigURL()
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return }
-        var lines = text.components(separatedBy: "\n")
-        var inThemeSection = false
-        var updated = false
-        for i in lines.indices {
-            let trimmed = lines[i].trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("theme") && trimmed.hasSuffix("{") {
-                inThemeSection = true
-            } else if inThemeSection && trimmed == "}" {
-                inThemeSection = false
-            } else if inThemeSection && trimmed.hasPrefix("name") && trimmed.contains("=") {
-                lines[i] = "    name = \(themeId)"
-                updated = true
-                break
-            }
-        }
-        if updated {
-            try? lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
-        }
     }
 
     private func presentOmarchyMenu() {
@@ -356,12 +374,27 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
 
         let styleChildren = [
             OmarchyMenuItem(
+                icon: "⌜",
+                title: "Toggle 90° Square Omarchy Corners",
+                detail: config.decoration.squareCorners ? "90° Square → Rounded" : "Rounded → 90° Square",
+                action: { [weak self] in
+                    guard let self else { return }
+                    self.config.decoration.squareCorners.toggle()
+                    let newRounding = self.config.decoration.squareCorners ? 0.0 : self.config.decoration.nativeWindowRounding
+                    self.config.decoration.rounding = newRounding
+                    self.persistConfigSetting(section: "decoration", key: "square_corners", value: self.config.decoration.squareCorners ? "true" : "false")
+                    self.persistConfigSetting(section: "decoration", key: "rounding", value: String(format: "%.1f", newRounding))
+                    self.workspaceManager.applyConfig(self.config)
+                }
+            ),
+            OmarchyMenuItem(
                 icon: "▬",
                 title: "Toggle Top Bar Style",
                 detail: config.bar.floatingPills ? "Floating → Edge" : "Edge → Floating",
                 action: { [weak self] in
                     guard let self else { return }
                     self.config.bar.floatingPills.toggle()
+                    self.persistConfigSetting(section: "bar", key: "floating_pills", value: self.config.bar.floatingPills ? "true" : "false")
                     self.topBarController.syncScreens(config: self.config)
                 }
             ),
@@ -372,6 +405,7 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
                 action: { [weak self] in
                     guard let self else { return }
                     self.config.general.showInactiveBorder.toggle()
+                    self.persistConfigSetting(section: "general", key: "show_inactive_border", value: self.config.general.showInactiveBorder ? "true" : "false")
                     self.workspaceManager.applyConfig(self.config)
                 }
             ),
@@ -382,6 +416,7 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
                 action: { [weak self] in
                     guard let self else { return }
                     self.config.decoration.dimInactive.toggle()
+                    self.persistConfigSetting(section: "decoration", key: "dim_inactive", value: self.config.decoration.dimInactive ? "true" : "false")
                     self.workspaceManager.applyConfig(self.config)
                 }
             )
@@ -390,13 +425,17 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
         let layoutChildren = [
             OmarchyMenuItem(
                 icon: "🌀",
-                title: "Dwindle (Fibonacci Spiral)",
-                action: { [weak self] in self?.workspaceManager.setActiveWorkspaceLayout(.dwindle) }
+                title: "Dwindle (Fibonacci Spiral — Current Workspace)",
+                action: { [weak self] in
+                    self?.workspaceManager.setActiveWorkspaceLayout(.dwindle)
+                }
             ),
             OmarchyMenuItem(
                 icon: "◫",
-                title: "Master-Stack Layout",
-                action: { [weak self] in self?.workspaceManager.setActiveWorkspaceLayout(.master) }
+                title: "Master-Stack (Current Workspace)",
+                action: { [weak self] in
+                    self?.workspaceManager.setActiveWorkspaceLayout(.master)
+                }
             ),
             OmarchyMenuItem(
                 icon: "⛶",
@@ -405,8 +444,8 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
             ),
             OmarchyMenuItem(
                 icon: "↺",
-                title: "Unpark & Restore All Windows",
-                action: { [weak self] in self?.workspaceManager.dispatch(.restoreParked) }
+                title: "Rescue All Windows to Current Workspace",
+                action: { [weak self] in self?.workspaceManager.rescueAllParkedWindows() }
             )
         ]
 
@@ -431,6 +470,11 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
             OmarchyMenuItem(
                 icon: "🔒",
                 title: "Lock Screen",
+                action: { TerminalResolver.lockScreenImmediately() }
+            ),
+            OmarchyMenuItem(
+                icon: "🌙",
+                title: "Sleep Display",
                 action: { TerminalResolver.execShellCommand("pmset displaysleepnow") }
             ),
             OmarchyMenuItem(
@@ -441,6 +485,7 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
         ]
 
         let root = [
+            OmarchyMenuItem(icon: "📁", title: "Open Finder (Files)", detail: "Opt+N", action: { TerminalResolver.openFinderWindow() }),
             OmarchyMenuItem(icon: "🎨", title: "Theme", detail: themeManager.currentTheme.displayName, children: themeChildren),
             OmarchyMenuItem(icon: "✨", title: "Style & Decorations", children: styleChildren),
             OmarchyMenuItem(icon: "⊞", title: "Tiling Layout", detail: config.general.layout.rawValue, children: layoutChildren),
@@ -465,9 +510,11 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
         case .monitors:
             let list = workspaceManager.monitorDTOs()
             let json = (try? encoder.encode(list)).flatMap { String(data: $0, encoding: .utf8) }
-            let human = list.map { m in
-                "Monitor \(m.name) (ID \(m.id)): \(Int(m.width))x\(Int(m.height)) @ \(Int(m.x)),\(Int(m.y)) | active workspace: \(m.activeWorkspaceId) | focused: \(m.focused) | notch: \(m.hasNotch)"
-            }.joined(separator: "\n")
+            let human = list.isEmpty
+                ? "No monitors initialized yet"
+                : list.map { m in
+                    "Monitor \(m.name) (ID \(m.id)): \(Int(m.width))x\(Int(m.height)) @ \(Int(m.x)),\(Int(m.y)) | active workspace: \(m.activeWorkspaceId) | focused: \(m.focused) | notch: \(m.hasNotch)"
+                }.joined(separator: "\n")
             return IPCResponse(ok: true, message: human, jsonPayload: req.jsonOutput ? json : nil)
 
         case .workspaces:
@@ -531,6 +578,7 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
             inputTap.updateBindings(from: config)
             workspaceManager.applyConfig(config)
             topBarController.syncScreens(config: config)
+            metalCoordinator.requestRender()
             return IPCResponse(ok: true, message: "ok")
 
         case .reload:
@@ -574,7 +622,6 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
         topBarController.hideAll()
         paletteController.dismissAll()
 
-        // Restore all off-viewport parked windows and native macOS Menu Bar & Dock prefs
         workspaceManager.restoreAllParkedWindowsOnExit(liveService: axService)
         chromeAutohide.restoreOriginalSettings()
     }

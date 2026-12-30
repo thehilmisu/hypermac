@@ -58,9 +58,10 @@ public final class SystemChromeAutohideManager {
                 originalMenuBarAutohide: currentMenu
             )
             let dir = backupURL.deletingLastPathComponent()
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             if let encoded = try? JSONEncoder().encode(baseline) {
                 try? encoded.write(to: backupURL, options: .atomic)
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backupURL.path)
             }
         }
 

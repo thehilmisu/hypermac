@@ -7,22 +7,34 @@ import HyperMacLang
 import HyperMacCore
 
 public struct BorderInstanceGPU {
-    public var rectCenter: SIMD2<Float>   // In display-local points (top-left origin)
-    public var rectHalfSize: SIMD2<Float> // Half width, half height in points
-    public var colorA: SIMD4<Float>
-    public var colorB: SIMD4<Float>
-    public var borderWidth: Float
-    public var cornerRadius: Float
-    public var roundingPower: Float
-    public var angleRadians: Float
-    public var dimFillAlpha: Float
-    public var pad0: Float = 0
-    public var pad1: Float = 0
-    public var pad2: Float = 0
+    public var rectCenter: SIMD2<Float>     // offset 0  (8B)
+    public var rectHalfSize: SIMD2<Float>   // offset 8  (8B)
+    public var colorA: SIMD4<Float>         // offset 16 (16B)
+    public var colorB: SIMD4<Float>         // offset 32 (16B)
+    public var spandrelColor: SIMD4<Float>  // offset 48 (16B) — 90-deg corner cap color
+    public var borderWidth: Float           // offset 64 (4B)
+    public var cornerRadius: Float          // offset 68 (4B)
+    public var roundingPower: Float         // offset 72 (4B)
+    public var angleRadians: Float          // offset 76 (4B)
+    public var dimFillAlpha: Float          // offset 80 (4B)
+    public var squareCorners: Float         // offset 84 (4B) — 1.0 = sharp 90-deg Omarchy mode
+    public var nativeWindowRadius: Float    // offset 88 (4B) — macOS chrome mask radius (~16.5pt)
+    public var zLayer: UInt32               // offset 92 (4B) — 0 = tiled layer, 1 = floating layer -> total 96B (16B aligned)
 }
 
 public struct OverlayUniformsGPU {
-    public var viewportSize: SIMD2<Float> // In points
+    public var viewportSize: SIMD2<Float>   // offset 0 (8B)
+    public var occluderCount: UInt32        // offset 8 (4B)
+    public var pad0: UInt32 = 0             // offset 12 (4B)
+    // Up to 8 foreground floating window rects (center.x, center.y, halfW, halfH) that occlude background tiled borders
+    public var occluder0: SIMD4<Float> = .zero
+    public var occluder1: SIMD4<Float> = .zero
+    public var occluder2: SIMD4<Float> = .zero
+    public var occluder3: SIMD4<Float> = .zero
+    public var occluder4: SIMD4<Float> = .zero
+    public var occluder5: SIMD4<Float> = .zero
+    public var occluder6: SIMD4<Float> = .zero
+    public var occluder7: SIMD4<Float> = .zero
 }
 
 public enum HyperMacShaders {
@@ -35,29 +47,43 @@ public enum HyperMacShaders {
         float2 rectHalfSize;
         float4 colorA;
         float4 colorB;
+        float4 spandrelColor;
         float borderWidth;
         float cornerRadius;
         float roundingPower;
         float angleRadians;
         float dimFillAlpha;
-        float pad0;
-        float pad1;
-        float pad2;
+        float squareCorners;
+        float nativeWindowRadius;
+        uint zLayer;
     };
 
     struct OverlayUniforms {
         float2 viewportSize;
+        uint occluderCount;
+        uint pad0;
+        float4 occluders[8];
     };
 
     struct VertexOut {
         float4 position [[position]];
         float2 localPoint;
+        float2 screenPoint;
         uint instanceId [[flat]];
     };
 
-    // Exact/smooth generalized superellipse (squircle) rounded-box SDF
+    // Exact sharp axis-aligned rectangle SDF
+    static float sdSharpBox(float2 p, float2 b) {
+        float2 d = abs(p) - b;
+        return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0);
+    }
+
+    // Generalized superellipse (squircle) rounded-box SDF
     static float sdSquircleBox(float2 p, float2 b, float r, float n) {
         float clampedR = min(r, min(b.x, b.y));
+        if (clampedR <= 0.05) {
+            return sdSharpBox(p, b);
+        }
         float2 q = abs(p) - b + clampedR;
         float2 qPos = max(q, 0.0);
         float outsideDist;
@@ -95,43 +121,83 @@ public enum HyperMacShaders {
         VertexOut out;
         out.position = float4(ndc, 0.0, 1.0);
         out.localPoint = localPt;
+        out.screenPoint = screenPt;
         out.instanceId = iid;
         return out;
     }
 
     fragment float4 borderFragment(
         VertexOut in [[stage_in]],
-        constant BorderInstance *instances [[buffer(0)]]
+        constant BorderInstance *instances [[buffer(0)]],
+        constant OverlayUniforms &uniforms [[buffer(1)]]
     ) {
         BorderInstance inst = instances[in.instanceId];
-        float power = clamp(inst.roundingPower, 2.0, 6.0);
 
-        // Outer boundary of border sits flush outside/around the window edge
+        // Clip background tiled decorations underneath any foreground floating windows
+        if (inst.zLayer == 0 && uniforms.occluderCount > 0) {
+            for (uint i = 0; i < uniforms.occluderCount && i < 8; ++i) {
+                float4 occ = uniforms.occluders[i];
+                float2 d = abs(in.screenPoint - occ.xy) - occ.zw;
+                if (max(d.x, d.y) <= 0.0) {
+                    discard_fragment();
+                }
+            }
+        }
+
+        bool isSquare = (inst.squareCorners > 0.5);
+        float power = clamp(inst.roundingPower, 2.0, 6.0);
+        float effectiveRadius = isSquare ? 0.0 : inst.cornerRadius;
+
+        // 1. Outer border stroke (sharp 90-deg box when square_corners = true, squircle otherwise)
         float halfStroke = inst.borderWidth * 0.5;
         float2 ringHalfSize = inst.rectHalfSize + float2(halfStroke, halfStroke);
-        float sdf = sdSquircleBox(in.localPoint, ringHalfSize, inst.cornerRadius + halfStroke, power);
+        float sdf = isSquare
+            ? sdSharpBox(in.localPoint, ringHalfSize)
+            : sdSquircleBox(in.localPoint, ringHalfSize, effectiveRadius + halfStroke, power);
 
-        // Anti-aliased ring mask centered on sdf == 0 with thickness borderWidth
-        float aa = fwidth(sdf) * 0.85;
+        float aa = max(fwidth(sdf) * 0.85, 0.45);
         float ringDist = abs(sdf) - halfStroke;
         float borderMask = (inst.borderWidth > 0.05) ? (1.0 - smoothstep(-aa, aa, ringDist)) : 0.0;
 
-        // Dual-color rotating directional/angular gradient across the window perimeter
+        // Rotating dual-color gradient across the window perimeter
         float2 dir = float2(cos(inst.angleRadians), sin(inst.angleRadians));
         float2 normPos = in.localPoint / max(inst.rectHalfSize, float2(1.0));
         float gradT = clamp(dot(normPos, dir) * 0.5 + 0.5, 0.0, 1.0);
         gradT = smoothstep(0.08, 0.92, gradT);
         float4 strokeColor = mix(inst.colorA, inst.colorB, gradT);
 
-        // Optional dim_inactive interior fill
-        float innerSdf = sdSquircleBox(in.localPoint, inst.rectHalfSize, inst.cornerRadius, power);
+        // 2. 90-degree Omarchy Corner Spandrel Cap:
+        // Fills the 4 crescent corner gaps between the sharp 90-deg window rectangle and
+        // macOS's native rounded squircle window cutout so zero wallpaper bleeds through.
+        float spandrelMask = 0.0;
+        if (isSquare && inst.nativeWindowRadius > 0.5) {
+            float sharpInnerSdf = sdSharpBox(in.localPoint, inst.rectHalfSize + float2(0.45));
+            float insideSharpRect = 1.0 - smoothstep(-aa, aa, sharpInnerSdf);
+
+            // Tuck 0.9pt inside macOS's native squircle chrome edge so no anti-aliased wallpaper seam shows
+            float chromeSdf = sdSquircleBox(
+                in.localPoint,
+                inst.rectHalfSize - float2(0.75),
+                inst.nativeWindowRadius,
+                4.0
+            );
+            float outsideMacOSRoundedChrome = smoothstep(-aa, aa, chromeSdf);
+            spandrelMask = insideSharpRect * outsideMacOSRoundedChrome * (1.0 - borderMask);
+        }
+
+        // 3. Optional dim_inactive interior fill
+        float innerSdf = isSquare
+            ? sdSharpBox(in.localPoint, inst.rectHalfSize)
+            : sdSquircleBox(in.localPoint, inst.rectHalfSize, effectiveRadius, power);
         float innerMask = (inst.dimFillAlpha > 0.001) ? (1.0 - smoothstep(-aa, aa, innerSdf)) : 0.0;
 
-        float4 dimColor = float4(0.0, 0.0, 0.0, inst.dimFillAlpha * innerMask);
         float4 borderPremul = float4(strokeColor.rgb * strokeColor.a * borderMask, strokeColor.a * borderMask);
-        float4 dimPremul = float4(0.0, 0.0, 0.0, dimColor.a * (1.0 - borderMask));
+        float spandrelAlpha = inst.spandrelColor.a * spandrelMask;
+        float4 spandrelPremul = float4(inst.spandrelColor.rgb * spandrelAlpha, spandrelAlpha);
+        float dimAlpha = inst.dimFillAlpha * innerMask * (1.0 - borderMask) * (1.0 - spandrelMask);
+        float4 dimPremul = float4(0.0, 0.0, 0.0, dimAlpha);
 
-        return borderPremul + dimPremul;
+        return borderPremul + spandrelPremul + dimPremul;
     }
     """
 }
@@ -159,7 +225,6 @@ public final class MetalBorderRenderer {
             desc.vertexFunction = vfn
             desc.fragmentFunction = ffn
             desc.colorAttachments[0].pixelFormat = .bgra8Unorm
-            // Premultiplied alpha blending for crisp subpixel SDF edges over transparent desktop
             desc.colorAttachments[0].isBlendingEnabled = true
             desc.colorAttachments[0].rgbBlendOperation = .add
             desc.colorAttachments[0].alphaBlendOperation = .add
@@ -176,7 +241,7 @@ public final class MetalBorderRenderer {
 
     public func render(
         instances: [BorderInstanceGPU],
-        viewportPoints: CGSize,
+        uniforms: OverlayUniformsGPU,
         in metalLayer: CAMetalLayer
     ) {
         guard let drawable = metalLayer.nextDrawable(),
@@ -191,16 +256,15 @@ public final class MetalBorderRenderer {
         if let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: pass) {
             if !instances.isEmpty {
                 encoder.setRenderPipelineState(pipelineState)
-                var uniforms = OverlayUniformsGPU(
-                    viewportSize: SIMD2<Float>(Float(viewportPoints.width), Float(viewportPoints.height))
-                )
+                var mutableUniforms = uniforms
                 instances.withUnsafeBytes { rawPtr in
                     if let base = rawPtr.baseAddress {
                         encoder.setVertexBytes(base, length: rawPtr.count, index: 0)
                         encoder.setFragmentBytes(base, length: rawPtr.count, index: 0)
                     }
                 }
-                encoder.setVertexBytes(&uniforms, length: MemoryLayout<OverlayUniformsGPU>.stride, index: 1)
+                encoder.setVertexBytes(&mutableUniforms, length: MemoryLayout<OverlayUniformsGPU>.stride, index: 1)
+                encoder.setFragmentBytes(&mutableUniforms, length: MemoryLayout<OverlayUniformsGPU>.stride, index: 1)
                 encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: instances.count)
             }
             encoder.endEncoding()
@@ -264,17 +328,21 @@ final class DisplayMetalOverlayWindow: NSWindow {
     }
 }
 
-/// Manages per-display 120 Hz ProMotion Metal border & dim overlays in lockstep with `WorkspaceManager.tickAnimations`.
+/// Manages per-display 120 Hz ProMotion Metal border, 90-degree corner spandrel, & dim overlays.
 public final class MetalOverlayCoordinator: NSObject {
     public let renderer: MetalBorderRenderer?
     private var overlays: [UInt32: DisplayMetalOverlayWindow] = [:]
     private var displayLink: CADisplayLink?
     private var startTime: TimeInterval = ProcessInfo.processInfo.systemUptime
-    private var lastRenderedWasEmpty = false
+    private var needsRedraw: Bool = true
+    private var isHighRateActive: Bool = false
 
     public var frameProvider: ((TimeInterval) -> (
         activeFrame: CGRect?,
+        activeIsFloating: Bool,
         inactiveFrames: [CGRect],
+        floatingOccluders: [CGRect],
+        themeBackground: RGBAColor,
         config: HyperConfig,
         isAnimating: Bool
     ))?
@@ -318,14 +386,27 @@ public final class MetalOverlayCoordinator: NSObject {
         }
 
         ensureDisplayLinkRunning()
+        requestRender()
     }
 
     public func ensureDisplayLinkRunning() {
         guard displayLink == nil, let screen = NSScreen.main ?? NSScreen.screens.first else { return }
         let link = screen.displayLink(target: self, selector: #selector(onDisplayTick(_:)))
         link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        link.isPaused = false
         link.add(to: .main, forMode: .common)
         self.displayLink = link
+        self.isHighRateActive = true
+    }
+
+    /// Wakes the display link on demand whenever window layout, focus, mouse drag, or theme changes.
+    public func requestRender() {
+        needsRedraw = true
+        if displayLink == nil {
+            ensureDisplayLinkRunning()
+        } else if displayLink?.isPaused == true {
+            displayLink?.isPaused = false
+        }
     }
 
     public func stop() {
@@ -351,22 +432,59 @@ public final class MetalOverlayCoordinator: NSObject {
         let borderW = Float(cfg.general.borderSize)
         let cornerR = Float(cfg.decoration.rounding)
         let power = Float(cfg.decoration.roundingPower)
+        let isSquare: Float = cfg.decoration.squareCorners ? 1.0 : 0.0
+        let nativeR = Float(cfg.decoration.nativeWindowRounding)
+        let spandrelCol = SIMD4<Float>(
+            Float(state.themeBackground.r),
+            Float(state.themeBackground.g),
+            Float(state.themeBackground.b),
+            1.0
+        )
 
-        let hasAnyDecorations = (state.activeFrame != nil && borderW > 0.05)
-            || ((cfg.general.showInactiveBorder || cfg.decoration.dimInactive) && !state.inactiveFrames.isEmpty)
+        let renderInactivePass = cfg.decoration.squareCorners || cfg.general.showInactiveBorder || cfg.decoration.dimInactive
+        let hasAnyDecorations = (state.activeFrame != nil && (borderW > 0.05 || cfg.decoration.squareCorners))
+            || (renderInactivePass && !state.inactiveFrames.isEmpty)
 
-        if !hasAnyDecorations && lastRenderedWasEmpty {
+        let isRotatingBorder = abs(cfg.decoration.borderRotationSpeed) > 0.05 && state.activeFrame != nil && borderW > 0.05
+        let wantsContinuousFrames = state.isAnimating || isRotatingBorder
+
+        // Adapt displayLink refresh rate: 120 Hz during bezier window motion, 30 Hz if optional border spin is enabled
+        if state.isAnimating && !isHighRateActive {
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+            isHighRateActive = true
+        } else if !state.isAnimating && isRotatingBorder && isHighRateActive {
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 30, preferred: 30)
+            isHighRateActive = false
+        }
+
+        guard needsRedraw || wantsContinuousFrames else {
+            link.isPaused = true
             return
         }
+        needsRedraw = false
 
         for (_, overlay) in overlays {
             var instances: [BorderInstanceGPU] = []
             let dispOrigin = overlay.quartzFrame.origin
 
-            // 1. Optional inactive borders & dim_inactive pass
-            if cfg.general.showInactiveBorder || cfg.decoration.dimInactive {
+            // Build local occluder list from floating windows on this display
+            var localOccluders: [SIMD4<Float>] = []
+            for occ in state.floatingOccluders where occ.intersects(overlay.quartzFrame) {
+                let loc = occ.offsetBy(dx: -dispOrigin.x, dy: -dispOrigin.y)
+                let pad = borderW + 1.0
+                localOccluders.append(SIMD4<Float>(
+                    Float(loc.midX),
+                    Float(loc.midY),
+                    Float(loc.width * 0.5 + CGFloat(pad)),
+                    Float(loc.height * 0.5 + CGFloat(pad))
+                ))
+                if localOccluders.count == 8 { break }
+            }
+
+            // 1. Inactive tiled windows: 90-degree spandrel caps + optional inactive border + optional dim_inactive
+            if renderInactivePass {
                 let inCol = Self.simdColor(cfg.general.inactiveBorder)
-                let inWidth = cfg.general.showInactiveBorder ? max(1.0, borderW * 0.75) : 0.0
+                let inWidth = cfg.general.showInactiveBorder ? max(1.0, borderW * 0.65) : 0.0
                 let dimAlpha = cfg.decoration.dimInactive ? Float(cfg.decoration.dimStrength) : 0.0
 
                 for rect in state.inactiveFrames where rect.intersects(overlay.quartzFrame) {
@@ -376,39 +494,63 @@ public final class MetalOverlayCoordinator: NSObject {
                         rectHalfSize: SIMD2<Float>(Float(localRect.width * 0.5), Float(localRect.height * 0.5)),
                         colorA: inCol,
                         colorB: inCol,
+                        spandrelColor: spandrelCol,
                         borderWidth: inWidth,
                         cornerRadius: cornerR,
                         roundingPower: power,
                         angleRadians: baseAngleRad,
-                        dimFillAlpha: dimAlpha
+                        dimFillAlpha: dimAlpha,
+                        squareCorners: isSquare,
+                        nativeWindowRadius: nativeR,
+                        zLayer: 0
                     ))
                 }
             }
 
-            // 2. Active window rotating dual-color gradient border
-            if let activeRect = state.activeFrame, borderW > 0.05, activeRect.intersects(overlay.quartzFrame) {
+            // 2. Active window rotating dual-color gradient border + 90-degree spandrel caps
+            if let activeRect = state.activeFrame, (borderW > 0.05 || cfg.decoration.squareCorners), activeRect.intersects(overlay.quartzFrame) {
                 let localRect = activeRect.offsetBy(dx: -dispOrigin.x, dy: -dispOrigin.y)
                 instances.append(BorderInstanceGPU(
                     rectCenter: SIMD2<Float>(Float(localRect.midX), Float(localRect.midY)),
                     rectHalfSize: SIMD2<Float>(Float(localRect.width * 0.5), Float(localRect.height * 0.5)),
                     colorA: Self.simdColor(cfg.general.activeBorder.primary),
                     colorB: Self.simdColor(cfg.general.activeBorder.secondary),
+                    spandrelColor: spandrelCol,
                     borderWidth: borderW,
                     cornerRadius: cornerR,
                     roundingPower: power,
                     angleRadians: liveAngle,
-                    dimFillAlpha: 0.0
+                    dimFillAlpha: 0.0,
+                    squareCorners: isSquare,
+                    nativeWindowRadius: nativeR,
+                    zLayer: state.activeIsFloating ? 1 : 0
                 ))
             }
 
+            var uniforms = OverlayUniformsGPU(
+                viewportSize: SIMD2<Float>(Float(overlay.quartzFrame.width), Float(overlay.quartzFrame.height)),
+                occluderCount: UInt32(localOccluders.count)
+            )
+            if localOccluders.count > 0 { uniforms.occluder0 = localOccluders[0] }
+            if localOccluders.count > 1 { uniforms.occluder1 = localOccluders[1] }
+            if localOccluders.count > 2 { uniforms.occluder2 = localOccluders[2] }
+            if localOccluders.count > 3 { uniforms.occluder3 = localOccluders[3] }
+            if localOccluders.count > 4 { uniforms.occluder4 = localOccluders[4] }
+            if localOccluders.count > 5 { uniforms.occluder5 = localOccluders[5] }
+            if localOccluders.count > 6 { uniforms.occluder6 = localOccluders[6] }
+            if localOccluders.count > 7 { uniforms.occluder7 = localOccluders[7] }
+
             renderer.render(
                 instances: instances,
-                viewportPoints: overlay.quartzFrame.size,
+                uniforms: uniforms,
                 in: overlay.metalLayer
             )
         }
 
-        lastRenderedWasEmpty = !hasAnyDecorations
+        // Pause displayLink immediately once stationary so idle CPU & GPU drop to 0.0%
+        if !wantsContinuousFrames || !hasAnyDecorations {
+            link.isPaused = true
+        }
     }
 
     private static func simdColor(_ c: RGBAColor) -> SIMD4<Float> {

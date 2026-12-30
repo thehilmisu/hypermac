@@ -3,12 +3,15 @@ import CoreGraphics
 import Carbon.HIToolbox
 import HyperMacLang
 
-/// Global `CGEventTap` input engine distinguishing `Left-Option` (`0x20`) from `Right-Option` (`0x40`),
-/// consuming matching key/mouse chords while leaving `Right-Option` free for symbols/accents.
+/// Global `CGEventTap` input engine running on its own dedicated real-time thread so UI/AX work on the main thread
+/// can never cause system-wide typing or cursor lag.
 public final class InputEventTap {
-    // Device-dependent modifier bitmasks in IOKit / IOLLEvent.h
     private static let nxDeviceLeftAltMask: UInt64  = 0x00000020
     private static let nxDeviceRightAltMask: UInt64 = 0x00000040
+
+    /// Schmitt-trigger hysteresis thresholds for yielding the Omarchy Top Bar to macOS's native Menu Bar.
+    public static let topEdgeEnterThreshold: CGFloat = 3.0
+    public static let topEdgeExitThreshold: CGFloat = 44.0
 
     public var onActionDispatched: ((DispatchAction) -> Void)?
     public var onMouseHoverQuartz: ((CGPoint) -> Void)?
@@ -19,10 +22,15 @@ public final class InputEventTap {
 
     private var keyBinds: [KeyBindDef] = []
     private var mouseBinds: [MouseBindDef] = []
+    private var monitorFrames: [CGRect] = []
+    private var followMouseEnabled: Bool = false
     private let lock = NSLock()
 
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
+    private var tapRunLoop: CFRunLoop?
+    private var tapThread: Thread?
+
     private var isDraggingViaMod = false
     private var activeDragButton: Int?
     private var isHoveringTopEdge = false
@@ -35,6 +43,13 @@ public final class InputEventTap {
         lock.lock()
         self.keyBinds = config.keyBinds
         self.mouseBinds = config.mouseBinds
+        self.followMouseEnabled = config.input.followMouse
+        lock.unlock()
+    }
+
+    public func updateMonitors(_ monitors: [MonitorDescriptor]) {
+        lock.lock()
+        self.monitorFrames = monitors.map(\.frame)
         lock.unlock()
     }
 
@@ -73,8 +88,26 @@ public final class InputEventTap {
         self.eventTap = tap
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
         self.runLoopSource = source
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CGEvent.tapEnable(tap: tap, enable: true)
+
+        let readySem = DispatchSemaphore(value: 0)
+        let thread = Thread { [weak self] in
+            let rl = CFRunLoopGetCurrent()
+            self?.lock.lock()
+            self?.tapRunLoop = rl
+            self?.lock.unlock()
+
+            if let source {
+                CFRunLoopAddSource(rl, source, .commonModes)
+            }
+            CGEvent.tapEnable(tap: tap, enable: true)
+            readySem.signal()
+            CFRunLoopRun()
+        }
+        thread.name = "com.hypermac.event-tap"
+        thread.qualityOfService = .userInteractive
+        self.tapThread = thread
+        thread.start()
+        _ = readySem.wait(timeout: .now() + .milliseconds(250))
         return true
     }
 
@@ -82,11 +115,40 @@ public final class InputEventTap {
         if let tap = eventTap {
             CGEvent.tapEnable(tap: tap, enable: false)
         }
-        if let src = runLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes)
+        lock.lock()
+        let rl = tapRunLoop
+        tapRunLoop = nil
+        lock.unlock()
+
+        if let rl {
+            if let src = runLoopSource {
+                CFRunLoopRemoveSource(rl, src, .commonModes)
+            }
+            CFRunLoopStop(rl)
         }
         eventTap = nil
         runLoopSource = nil
+        tapThread = nil
+    }
+
+    /// Evaluates Schmitt-trigger top-edge hysteresis for a cursor position (exposed for unit testing).
+    public static func evaluateTopEdgeHysteresis(
+        currentlyYielding: Bool,
+        cursorQuartz: CGPoint,
+        monitorFrames: [CGRect]
+    ) -> Bool {
+        let localTopDistance: CGFloat
+        if let mon = monitorFrames.first(where: { cursorQuartz.x >= $0.minX && cursorQuartz.x < $0.maxX && cursorQuartz.y >= $0.minY - 5 && cursorQuartz.y < $0.maxY }) {
+            localTopDistance = cursorQuartz.y - mon.minY
+        } else {
+            localTopDistance = cursorQuartz.y
+        }
+
+        if !currentlyYielding {
+            return localTopDistance <= topEdgeEnterThreshold
+        } else {
+            return localTopDistance <= topEdgeExitThreshold
+        }
     }
 
     private func handleEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
@@ -113,30 +175,40 @@ public final class InputEventTap {
             lock.unlock()
 
             if let action = matchedAction {
-                DispatchQueue.main.async { [weak self] in
-                    self?.onActionDispatched?(action)
+                let isAutorepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+                if !isAutorepeat || action.allowsKeyRepeat {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onActionDispatched?(action)
+                    }
                 }
-                // Consume chord so underlying app doesn't receive stray option-characters
+                // Always swallow matched chord (even on suppressed key-repeat) so stray symbols never leak
                 return nil
             }
             return Unmanaged.passUnretained(event)
 
         case .mouseMoved:
             let loc = event.location
-            let nearTop = loc.y <= 3.0
-            if nearTop != isHoveringTopEdge {
-                isHoveringTopEdge = nearTop
+            lock.lock()
+            let monFrames = self.monitorFrames
+            let shouldFollowMouse = self.followMouseEnabled
+            lock.unlock()
+
+            let nextYield = Self.evaluateTopEdgeHysteresis(
+                currentlyYielding: isHoveringTopEdge,
+                cursorQuartz: loc,
+                monitorFrames: monFrames
+            )
+            if nextYield != isHoveringTopEdge {
+                isHoveringTopEdge = nextYield
                 DispatchQueue.main.async { [weak self] in
-                    self?.onTopScreenEdgeHoverChanged?(nearTop)
-                }
-            } else if isHoveringTopEdge && loc.y > 38.0 {
-                isHoveringTopEdge = false
-                DispatchQueue.main.async { [weak self] in
-                    self?.onTopScreenEdgeHoverChanged?(false)
+                    self?.onTopScreenEdgeHoverChanged?(nextYield)
                 }
             }
-            DispatchQueue.main.async { [weak self] in
-                self?.onMouseHoverQuartz?(loc)
+
+            if shouldFollowMouse {
+                DispatchQueue.main.async { [weak self] in
+                    self?.onMouseHoverQuartz?(loc)
+                }
             }
             return Unmanaged.passUnretained(event)
 
@@ -196,7 +268,6 @@ public final class InputEventTap {
             let hasRight = (raw & nxDeviceRightAltMask) != 0
             if hasLeft { out.insert(.leftAlt) }
             if hasRight { out.insert(.rightAlt) }
-            // Synthetic events without device bits default to leftAlt
             if !hasLeft && !hasRight { out.insert(.leftAlt) }
         }
         if flags.contains(.maskShift) { out.insert(.shift) }

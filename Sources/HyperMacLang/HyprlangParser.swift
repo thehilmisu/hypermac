@@ -111,6 +111,8 @@ public final class HyprlangParser {
                 config.general.inactiveBorder = theme.inactiveBorder
             }
         }
+        config.general.hasCustomActiveBorder = explicitActiveBorderSet
+        config.general.hasCustomInactiveBorder = explicitInactiveBorderSet
     }
 
     private func parseFileInto(url: URL, config: inout HyperConfig) {
@@ -248,21 +250,35 @@ public final class HyprlangParser {
                 return reportInvalid(value, for: key, file: filePath, line: lineNo)
             }
             config.general.activeBorder = spec
+            config.general.hasCustomActiveBorder = true
             explicitActiveBorderSet = true
         case "general:col.inactive_border":
             guard let color = Self.parseSingleColor(value) else {
                 return reportInvalid(value, for: key, file: filePath, line: lineNo)
             }
             config.general.inactiveBorder = color
+            config.general.hasCustomInactiveBorder = true
             explicitInactiveBorderSet = true
         case "general:show_inactive_border":
             guard let b = Self.parseBool(value) else { return reportInvalid(value, for: key, file: filePath, line: lineNo) }
             config.general.showInactiveBorder = b
 
         // --- Decoration ---
+        case "decoration:square_corners":
+            guard let b = Self.parseBool(value) else { return reportInvalid(value, for: key, file: filePath, line: lineNo) }
+            config.decoration.squareCorners = b
+            if b {
+                config.decoration.rounding = 0
+            }
+        case "decoration:native_window_rounding":
+            guard let v = Double(value) else { return reportInvalid(value, for: key, file: filePath, line: lineNo) }
+            config.decoration.nativeWindowRounding = min(max(v, 0.0), 40.0)
         case "decoration:rounding":
             guard let v = Double(value) else { return reportInvalid(value, for: key, file: filePath, line: lineNo) }
             config.decoration.rounding = max(0, v)
+            if v > 0.5 {
+                config.decoration.squareCorners = false
+            }
         case "decoration:rounding_power":
             guard let v = Double(value) else { return reportInvalid(value, for: key, file: filePath, line: lineNo) }
             config.decoration.roundingPower = min(max(v, 1.0), 8.0)
@@ -598,6 +614,10 @@ public final class HyprlangParser {
         case "=", "equal", "equals", "plus": return "equal"
         case "[", "bracketleft": return "["
         case "]", "bracketright": return "]"
+        case "left", "leftarrow", "arrowleft": return "left"
+        case "right", "rightarrow", "arrowright": return "right"
+        case "up", "uparrow", "arrowup": return "up"
+        case "down", "downarrow", "arrowdown": return "down"
         default: return raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         }
     }

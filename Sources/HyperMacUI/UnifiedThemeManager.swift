@@ -148,23 +148,65 @@ public final class UnifiedThemeManager: ObservableObject {
         return lines.joined(separator: "\n") + "\n"
     }
 
-    /// Safely updates only `"workbench.colorTheme"` inside an existing `settings.json` without clobbering any other keys.
+    /// Surgically updates ONLY `"workbench.colorTheme"` in-place inside an existing `settings.json` (or JSONC),
+    /// preserving 100% of user key ordering, indentation, comments (`//`), and trailing commas.
     @discardableResult
     public static func safelyUpdateJSONThemeKey(at settingsURL: URL, themeName: String) -> Bool {
         guard FileManager.default.fileExists(atPath: settingsURL.path),
-              let data = try? Data(contentsOf: settingsURL),
-              var jsonObj = (try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])) as? [String: Any] else {
+              let original = try? String(contentsOf: settingsURL, encoding: .utf8) else {
             return false
         }
-        if (jsonObj["workbench.colorTheme"] as? String) == themeName {
+
+        let escapedTheme = themeName
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+
+        var lines = original.components(separatedBy: "\n")
+        let keyPattern = #"("workbench\.colorTheme"\s*:\s*)"(?:[^"\\]|\\.)*""#
+        guard let regex = try? NSRegularExpression(pattern: keyPattern, options: []) else {
+            return false
+        }
+
+        var replacedExisting = false
+        for idx in lines.indices {
+            let trimmed = lines[idx].trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("//") { continue }
+            let nsRange = NSRange(lines[idx].startIndex..<lines[idx].endIndex, in: lines[idx])
+            if regex.firstMatch(in: lines[idx], options: [], range: nsRange) != nil {
+                lines[idx] = regex.stringByReplacingMatches(
+                    in: lines[idx],
+                    options: [],
+                    range: nsRange,
+                    withTemplate: "$1\"\(escapedTheme)\""
+                )
+                replacedExisting = true
+                break
+            }
+        }
+
+        let updatedText: String
+        if replacedExisting {
+            updatedText = lines.joined(separator: "\n")
+        } else {
+            // Insert cleanly after the first top-level `{`
+            guard let braceIdx = original.firstIndex(of: "{") else { return false }
+            let afterBrace = original[original.index(after: braceIdx)...]
+            let trimmedAfter = afterBrace.trimmingCharacters(in: .whitespacesAndNewlines)
+            let prefix = String(original[...braceIdx])
+            let suffix = String(afterBrace)
+            if trimmedAfter.hasPrefix("}") {
+                updatedText = "\(prefix)\n  \"workbench.colorTheme\": \"\(escapedTheme)\"\(suffix)"
+            } else {
+                updatedText = "\(prefix)\n  \"workbench.colorTheme\": \"\(escapedTheme)\",\(suffix)"
+            }
+        }
+
+        if updatedText == original {
             return true
         }
-        jsonObj["workbench.colorTheme"] = themeName
-        guard let updatedData = try? JSONSerialization.data(withJSONObject: jsonObj, options: [.prettyPrinted, .sortedKeys]) else {
-            return false
-        }
+
         do {
-            try updatedData.write(to: settingsURL, options: .atomic)
+            try updatedText.write(to: settingsURL, atomically: true, encoding: .utf8)
             return true
         } catch {
             return false

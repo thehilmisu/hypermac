@@ -38,6 +38,13 @@ public final class ConfigWatcher {
         source.resume()
     }
 
+    public func recordSelfWrite() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.lastContentSignature = try? Data(contentsOf: self.configURL)
+        }
+    }
+
     public func stop() {
         debounceWorkItem?.cancel()
         debounceWorkItem = nil

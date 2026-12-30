@@ -106,9 +106,10 @@ public final class ParkedWindowJournal {
             return
         }
         let dir = journalURL.deletingLastPathComponent()
-        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         if let data = try? JSONEncoder().encode(records) {
             try? data.write(to: journalURL, options: .atomic)
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: journalURL.path)
         }
     }
 }

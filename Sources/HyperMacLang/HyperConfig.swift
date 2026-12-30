@@ -90,6 +90,7 @@ public struct ModifierMask: OptionSet, Codable, Hashable, Sendable {
 public enum DispatchAction: Codable, Equatable, Sendable {
     case exec(String)
     case terminal
+    case finder
     case launcher
     case omarchyMenu
     case killActive
@@ -111,18 +112,35 @@ public enum DispatchAction: Codable, Equatable, Sendable {
     case restoreParked
     case quit
 
+    /// Only continuous adjustment actions (like split resizing or focus stepping) should repeat when held down;
+    /// destructive, spawning, or mode-toggling chords must ignore key auto-repeat.
+    public var allowsKeyRepeat: Bool {
+        switch self {
+        case .splitRatioDelta, .moveFocus:
+            return true
+        default:
+            return false
+        }
+    }
+
     public static func parse(dispatcher: String, argument: String) -> DispatchAction? {
         let d = dispatcher.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let arg = argument.trimmingCharacters(in: .whitespacesAndNewlines)
 
         switch d {
         case "exec":
-            if arg.lowercased() == "$terminal" || arg.lowercased() == "auto-terminal" || arg.isEmpty {
+            let lowerArg = arg.lowercased()
+            if lowerArg == "$terminal" || lowerArg == "auto-terminal" || arg.isEmpty {
                 return .terminal
+            }
+            if lowerArg == "$filemanager" || lowerArg == "finder" {
+                return .finder
             }
             return .exec(arg)
         case "terminal":
             return .terminal
+        case "finder", "filemanager", "files":
+            return .finder
         case "launcher":
             return .launcher
         case "omarchymenu", "menu":
@@ -303,22 +321,26 @@ public struct GeneralConfig: Codable, Equatable, Sendable {
     public var activeBorder: GradientBorderSpec = OmarchyTheme.tokyoNight.activeBorder
     public var inactiveBorder: RGBAColor = OmarchyTheme.tokyoNight.inactiveBorder
     public var showInactiveBorder: Bool = false
+    public var hasCustomActiveBorder: Bool = false
+    public var hasCustomInactiveBorder: Bool = false
     public var sideDockFractionMax: Double = 0.34
 
     public init() {}
 }
 
 public struct DecorationConfig: Codable, Equatable, Sendable {
-    public var rounding: Double
+    public var rounding: Double = 12.5
     public var roundingPower: Double = 4.0 // Continuous squircle exponent (2.0 = circle, 4.0 = Apple squircle)
-    public var borderRotationSpeed: Double = 55.0 // Degrees per second (0 = static angle)
+    public var squareCorners: Bool = false
+    public var nativeWindowRounding: Double
+    public var borderRotationSpeed: Double = 0.0 // Degrees per second (0 = zero-CPU static 45-deg dual-color gradient)
     public var dimInactive: Bool = false
     public var dimStrength: Double = 0.16
 
     public init() {
         let major = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
-        // macOS 26/27 uses larger concentric window chrome corner radii (~16pt); macOS 14/15 uses ~11pt
-        self.rounding = major >= 26 ? 16.0 : 11.0
+        // macOS 26/27 uses ~16.5pt concentric window chrome radius; macOS 15 uses ~11.5pt
+        self.nativeWindowRounding = major >= 26 ? 16.5 : 11.5
     }
 }
 
@@ -404,6 +426,7 @@ public struct HyperConfig: Codable, Equatable, Sendable {
     public static func defaultKeyBinds(mainMod: ModifierMask) -> [KeyBindDef] {
         var binds: [KeyBindDef] = [
             KeyBindDef(modifiers: mainMod, key: "return", action: .terminal),
+            KeyBindDef(modifiers: mainMod, key: "n", action: .finder),
             KeyBindDef(modifiers: mainMod, key: "space", action: .launcher),
             KeyBindDef(modifiers: mainMod.union(.shift), key: "space", action: .omarchyMenu),
             KeyBindDef(modifiers: mainMod, key: "w", action: .killActive),
@@ -425,6 +448,10 @@ public struct HyperConfig: Codable, Equatable, Sendable {
             KeyBindDef(modifiers: mainMod.union(.shift), key: "j", action: .swapWindow(.down)),
             KeyBindDef(modifiers: mainMod.union(.shift), key: "k", action: .swapWindow(.up)),
             KeyBindDef(modifiers: mainMod.union(.shift), key: "l", action: .swapWindow(.right)),
+            KeyBindDef(modifiers: mainMod.union(.shift), key: "left", action: .swapWindow(.left)),
+            KeyBindDef(modifiers: mainMod.union(.shift), key: "down", action: .swapWindow(.down)),
+            KeyBindDef(modifiers: mainMod.union(.shift), key: "up", action: .swapWindow(.up)),
+            KeyBindDef(modifiers: mainMod.union(.shift), key: "right", action: .swapWindow(.right)),
             KeyBindDef(modifiers: mainMod, key: "minus", action: .splitRatioDelta(-0.05)),
             KeyBindDef(modifiers: mainMod, key: "equal", action: .splitRatioDelta(0.05)),
             KeyBindDef(modifiers: mainMod.union(.shift), key: "r", action: .reloadConfig)
@@ -472,15 +499,19 @@ public struct HyperConfig: Codable, Equatable, Sendable {
         gaps_out = 10
         border_size = 2.5
         layout = dwindle
-        col.active_border = rgba(33ccffee) rgba(bb9af7ee) 45deg
-        col.inactive_border = rgba(41486866)
+        # Border colors automatically follow your active Omarchy theme.
+        # Uncomment below only if you want fixed custom colors across all themes:
+        # col.active_border = rgba(33ccffee) rgba(bb9af7ee) 45deg
+        # col.inactive_border = rgba(41486866)
         show_inactive_border = false
     }
 
     decoration {
-        rounding = \(DecorationConfig().rounding)
+        square_corners = false
+        rounding = 12.5
         rounding_power = 4.0
-        border_rotation_speed = 55.0
+        native_window_rounding = \(DecorationConfig().nativeWindowRounding)
+        border_rotation_speed = 0.0
         dim_inactive = false
         dim_strength = 0.16
     }
@@ -526,6 +557,7 @@ public struct HyperConfig: Codable, Equatable, Sendable {
 
     # --- Omarchy Keybinds ---
     bind = $mainMod, Return, exec, $terminal
+    bind = $mainMod, N, finder
     bind = $mainMod, Space, launcher
     bind = $mainMod SHIFT, Space, omarchymenu
     bind = $mainMod, W, killactive
@@ -537,11 +569,19 @@ public struct HyperConfig: Codable, Equatable, Sendable {
     bind = $mainMod SHIFT, S, movetoworkspace, special
     bind = $mainMod SHIFT, R, reload
 
-    # --- Directional Focus & Swap ---
+    # --- Directional Focus & Swap (Arrow Keys & Vim HJKL) ---
+    bind = $mainMod, Left, movefocus, l
+    bind = $mainMod, Down, movefocus, d
+    bind = $mainMod, Up, movefocus, u
+    bind = $mainMod, Right, movefocus, r
     bind = $mainMod, H, movefocus, l
     bind = $mainMod, J, movefocus, d
     bind = $mainMod, K, movefocus, u
     bind = $mainMod, L, movefocus, r
+    bind = $mainMod SHIFT, Left, swapwindow, l
+    bind = $mainMod SHIFT, Down, swapwindow, d
+    bind = $mainMod SHIFT, Up, swapwindow, u
+    bind = $mainMod SHIFT, Right, swapwindow, r
     bind = $mainMod SHIFT, H, swapwindow, l
     bind = $mainMod SHIFT, J, swapwindow, d
     bind = $mainMod SHIFT, K, swapwindow, u

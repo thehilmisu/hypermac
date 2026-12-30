@@ -174,12 +174,14 @@ final class HyperMacTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         let journalURL = tempDir.appendingPathComponent("parked.json")
+        let sessionURL = tempDir.appendingPathComponent("session.json")
         let journal = ParkedWindowJournal(journalURL: journalURL)
+        let sessionStore = WorkspaceSessionStore(sessionURL: sessionURL)
         let driver = MockWindowDriver()
         var cfg = HyperConfig.withOmarchyDefaults()
         cfg.animationsEnabled = false
 
-        let manager = WorkspaceManager(config: cfg, driver: driver, parkedJournal: journal)
+        let manager = WorkspaceManager(config: cfg, driver: driver, parkedJournal: journal, sessionStore: sessionStore)
         let mon1 = MonitorDescriptor(id: 1, name: "Built-in Retina", frame: CGRect(x: 0, y: 0, width: 1512, height: 982), hasNotch: true, notchSafeTopInset: 32)
         let mon2 = MonitorDescriptor(id: 2, name: "Studio Display", frame: CGRect(x: 1512, y: 0, width: 2560, height: 1440))
         manager.updateMonitors([mon1, mon2])
@@ -220,11 +222,12 @@ final class HyperMacTests: XCTestCase {
         XCTAssertEqual(overshoot.evaluate(at: 1.0), 1.0, accuracy: 1e-5)
         XCTAssertGreaterThan(overshoot.evaluate(at: 0.65), 1.0, "Overshoot curve should exceed 1.0 mid-transition")
 
-        // Verify GPU buffer alignment & stride match Metal float4 alignment rules (80 bytes, 16-byte aligned)
-        XCTAssertEqual(MemoryLayout<BorderInstanceGPU>.stride, 80)
+        // Verify GPU buffer alignment & stride match Metal float4 alignment rules (96 bytes, 16-byte aligned)
+        XCTAssertEqual(MemoryLayout<BorderInstanceGPU>.stride, 96)
         XCTAssertEqual(MemoryLayout<BorderInstanceGPU>.alignment, 16)
         XCTAssertTrue(HyperMacShaders.borderMSL.contains("vertex VertexOut borderVertex"))
         XCTAssertTrue(HyperMacShaders.borderMSL.contains("fragment float4 borderFragment"))
+        XCTAssertTrue(HyperMacShaders.borderMSL.contains("spandrelMask"))
 
         // When running outside headless sandbox with IOKit GPU access, verify live Metal pipeline compilation
         if MTLCreateSystemDefaultDevice() != nil {
@@ -237,23 +240,26 @@ final class HyperMacTests: XCTestCase {
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        // 1. Test non-destructive Cursor settings.json update
+        // 1. Test non-destructive JSONC-preserving Cursor settings.json update (preserves comments, key order & trailing commas)
         let settingsURL = tempDir.appendingPathComponent("settings.json")
-        let initialJSON = """
+        let initialJSONC = """
         {
+          // Keep my custom editor comments & exact ordering!
+          "zeta.lastKeyFirst": true,
           "editor.fontSize": 14,
+          "workbench.colorTheme": "Old Theme",
           "vim.useSystemClipboard": true,
-          "workbench.colorTheme": "Old Theme"
         }
         """
-        try initialJSON.write(to: settingsURL, atomically: true, encoding: .utf8)
+        try initialJSONC.write(to: settingsURL, atomically: true, encoding: .utf8)
         XCTAssertTrue(UnifiedThemeManager.safelyUpdateJSONThemeKey(at: settingsURL, themeName: "Catppuccin Mocha"))
 
-        let updatedData = try Data(contentsOf: settingsURL)
-        let parsed = try XCTUnwrap(JSONSerialization.jsonObject(with: updatedData) as? [String: Any])
-        XCTAssertEqual(parsed["editor.fontSize"] as? Int, 14)
-        XCTAssertEqual(parsed["vim.useSystemClipboard"] as? Bool, true)
-        XCTAssertEqual(parsed["workbench.colorTheme"] as? String, "Catppuccin Mocha")
+        let updatedText = try String(contentsOf: settingsURL, encoding: .utf8)
+        XCTAssertTrue(updatedText.contains("// Keep my custom editor comments & exact ordering!"))
+        XCTAssertTrue(updatedText.contains("\"workbench.colorTheme\": \"Catppuccin Mocha\""))
+        let zetaPos = try XCTUnwrap(updatedText.range(of: "zeta.lastKeyFirst")?.lowerBound)
+        let editorPos = try XCTUnwrap(updatedText.range(of: "editor.fontSize")?.lowerBound)
+        XCTAssertLessThan(zetaPos, editorPos, "Original key ordering must be preserved without sorting")
 
         // 2. Test Ghostty, Kitty & Helix include snippet generation
         let themeMgr = UnifiedThemeManager(initialTheme: .tokyoNight, baseConfigDir: tempDir)
@@ -285,5 +291,546 @@ final class HyperMacTests: XCTestCase {
         XCTAssertGreaterThan(ghosttyScore, 30)
         XCTAssertGreaterThan(godotScore, 10)
         XCTAssertNil(FuzzyScorer.score(query: "xyz", candidate: "Ghostty"))
+    }
+
+    func testWorkspaceSessionMemoryAcrossRestartsAndArrowKeyBinds() throws {
+        // 1. Verify default config template includes Left/Down/Up/Right arrow binds
+        let parsed = HyprlangParser().parse(source: HyperConfig.defaultConfigTemplate)
+        XCTAssertTrue(parsed.config.keyBinds.contains(where: { $0.key == "left" && $0.action == .moveFocus(.left) }))
+        XCTAssertTrue(parsed.config.keyBinds.contains(where: { $0.key == "right" && $0.action == .moveFocus(.right) }))
+        XCTAssertTrue(parsed.config.keyBinds.contains(where: { $0.key == "up" && $0.action == .moveFocus(.up) }))
+        XCTAssertTrue(parsed.config.keyBinds.contains(where: { $0.key == "down" && $0.action == .moveFocus(.down) }))
+
+        // 2. Verify WorkspaceSessionStore remembers window workspaces across full restart (even after shutdown unpark!)
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let journalURL = tempDir.appendingPathComponent("parked.json")
+        let sessionURL = tempDir.appendingPathComponent("session.json")
+        var cfg = HyperConfig.withOmarchyDefaults()
+        cfg.animationsEnabled = false
+
+        let mon = MonitorDescriptor(id: 1, name: "Built-in Retina Display", frame: CGRect(x: 0, y: 0, width: 1512, height: 982))
+        let w1 = WindowMetadata(windowId: 501, pid: 10, bundleId: "com.mitchellh.ghostty", appName: "Ghostty", title: "cli", currentFrame: CGRect(x: 20, y: 40, width: 700, height: 800))
+        let w2 = WindowMetadata(windowId: 502, pid: 20, bundleId: "com.apple.Safari", appName: "Safari", title: "GitHub", currentFrame: CGRect(x: 20, y: 40, width: 700, height: 800))
+        let w3 = WindowMetadata(windowId: 503, pid: 30, bundleId: "com.google.Chrome", appName: "Google Chrome", title: "Mail", currentFrame: CGRect(x: 20, y: 40, width: 700, height: 800))
+
+        // First run: move w2 -> Workspace 2, w3 -> Workspace 4, keep active workspace = 1, then shut down cleanly
+        do {
+            let driver1 = MockWindowDriver()
+            driver1.windows = [w1, w2, w3]
+            let mgr1 = WorkspaceManager(
+                config: cfg,
+                driver: driver1,
+                parkedJournal: ParkedWindowJournal(journalURL: journalURL),
+                sessionStore: WorkspaceSessionStore(sessionURL: sessionURL)
+            )
+            mgr1.updateMonitors([mon])
+            mgr1.reconcileWindows(driver1.windows)
+
+            mgr1.focusSpecificWindow(502)
+            mgr1.moveFocusedWindow(toWorkspace: 2, followFocus: false)
+
+            mgr1.focusSpecificWindow(503)
+            mgr1.moveFocusedWindow(toWorkspace: 4, followFocus: false)
+
+            mgr1.restoreAllParkedWindowsOnExit()
+        }
+
+        // Second run (restart!): all 3 windows appear on screen, session memory restores w1->1, w2->2 (parked!), w3->4 (parked!)
+        let driver2 = MockWindowDriver()
+        driver2.windows = [w1, w2, w3]
+        let mgr2 = WorkspaceManager(
+            config: cfg,
+            driver: driver2,
+            parkedJournal: ParkedWindowJournal(journalURL: journalURL),
+            sessionStore: WorkspaceSessionStore(sessionURL: sessionURL)
+        )
+        mgr2.updateMonitors([mon])
+        mgr2.reconcileWindows(driver2.windows)
+
+        XCTAssertEqual(mgr2.windows[501]?.workspaceId, 1)
+        XCTAssertEqual(mgr2.windows[502]?.workspaceId, 2)
+        XCTAssertEqual(mgr2.windows[503]?.workspaceId, 4)
+        XCTAssertFalse(mgr2.windows[501]?.isParked ?? true)
+        XCTAssertTrue(mgr2.windows[502]?.isParked ?? false, "Restored inactive workspace window must auto-park on startup")
+        XCTAssertTrue(mgr2.windows[503]?.isParked ?? false, "Restored inactive workspace window must auto-park on startup")
+
+        // Privacy check: raw window titles must never appear in session.json on disk, and permissions must be 0600
+        let rawSessionText = try String(contentsOf: sessionURL, encoding: .utf8)
+        XCTAssertFalse(rawSessionText.contains("GitHub"))
+        XCTAssertFalse(rawSessionText.contains("Mail"))
+        let attrs = try FileManager.default.attributesOfItem(atPath: sessionURL.path)
+        XCTAssertEqual((attrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+    }
+
+    // MARK: - 6. Regression Suite for All 9 QA-Reported Bugs & Static Findings
+
+    func testBug1_HiddenOrBusyAppPreservesWorkspaceAndParkedJournal() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let journal = ParkedWindowJournal(journalURL: tempDir.appendingPathComponent("parked.json"))
+        let session = WorkspaceSessionStore(sessionURL: tempDir.appendingPathComponent("session.json"))
+        let driver = MockWindowDriver()
+        var cfg = HyperConfig.withOmarchyDefaults()
+        cfg.animationsEnabled = false
+
+        let mgr = WorkspaceManager(config: cfg, driver: driver, parkedJournal: journal, sessionStore: session)
+        mgr.updateMonitors([MonitorDescriptor(id: 1, name: "Main", frame: CGRect(x: 0, y: 0, width: 1440, height: 900))])
+
+        let w1 = WindowMetadata(windowId: 11, pid: 100, bundleId: "app.one", appName: "One", title: "One", currentFrame: CGRect(x: 0, y: 30, width: 700, height: 800))
+        let w2 = WindowMetadata(windowId: 22, pid: 200, bundleId: "app.two", appName: "Two", title: "Secret Subject", currentFrame: CGRect(x: 0, y: 30, width: 700, height: 800))
+        mgr.reconcileWindows([w1, w2])
+
+        // Move w2 to Workspace 3 (parked) while viewing Workspace 1
+        mgr.focusSpecificWindow(22)
+        mgr.moveFocusedWindow(toWorkspace: 3, followFocus: false)
+        XCTAssertEqual(mgr.windows[22]?.workspaceId, 3)
+        XCTAssertNotNil(journal.parkedRecord(for: 22))
+
+        // App 200 is busy/unresponsive for one scan -> w2 must NOT be dropped or lose its parked journal!
+        mgr.reconcileWindows(WindowScanResult(windows: [w1], hiddenPids: [], unresponsivePids: [200]))
+        XCTAssertEqual(mgr.windows[22]?.workspaceId, 3)
+        XCTAssertNotNil(journal.parkedRecord(for: 22))
+
+        // App 200 is hidden via Cmd+H -> w2 must STILL remember Workspace 3 and keep its parked rescue record!
+        mgr.reconcileWindows(WindowScanResult(windows: [w1], hiddenPids: [200], unresponsivePids: []))
+        XCTAssertEqual(mgr.windows[22]?.workspaceId, 3)
+        XCTAssertNotNil(journal.parkedRecord(for: 22))
+
+        // App 200 unhides while user is still on Workspace 1 -> w2 stays on Workspace 3 (parked), NOT dumped onto Workspace 1!
+        mgr.reconcileWindows(WindowScanResult(windows: [w1, w2], hiddenPids: [], unresponsivePids: []))
+        XCTAssertEqual(mgr.windows[22]?.workspaceId, 3)
+        XCTAssertTrue(mgr.windows[22]?.isParked ?? false)
+    }
+
+    func testBug2_AnimationsDisabledStillAppliesWindowFramesImmediately() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let driver = MockWindowDriver()
+        var cfg = HyperConfig.withOmarchyDefaults()
+        cfg.animationsEnabled = false
+
+        let mgr = WorkspaceManager(
+            config: cfg,
+            driver: driver,
+            parkedJournal: ParkedWindowJournal(journalURL: tempDir.appendingPathComponent("p.json")),
+            sessionStore: WorkspaceSessionStore(sessionURL: tempDir.appendingPathComponent("s.json"))
+        )
+        mgr.updateMonitors([MonitorDescriptor(id: 1, name: "Main", frame: CGRect(x: 0, y: 0, width: 1440, height: 900))])
+
+        let w1 = WindowMetadata(windowId: 1, pid: 10, bundleId: "a", appName: "A", title: "A", currentFrame: CGRect(x: 50, y: 50, width: 400, height: 400))
+        mgr.reconcileWindows([w1])
+        let fullWidthRect = try XCTUnwrap(driver.appliedFrames[1])
+        XCTAssertGreaterThan(fullWidthRect.width, 1300)
+
+        // Add second window with animations OFF -> w1 MUST shrink to left half immediately via driver.applyFrame!
+        let w2 = WindowMetadata(windowId: 2, pid: 20, bundleId: "b", appName: "B", title: "B", currentFrame: CGRect(x: 80, y: 80, width: 400, height: 400))
+        mgr.reconcileWindows([w1, w2])
+        let splitRect1 = try XCTUnwrap(driver.appliedFrames[1])
+        let splitRect2 = try XCTUnwrap(driver.appliedFrames[2])
+        XCTAssertLessThan(splitRect1.width, 750, "Existing window must receive updated half-screen position even with animations off")
+        XCTAssertGreaterThan(splitRect2.minX, splitRect1.maxX)
+    }
+
+    func testBug3_MonocleNewTiledWindowAndFloatingDialogNeverVanish() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let driver = MockWindowDriver()
+        var cfg = HyperConfig.withOmarchyDefaults()
+        cfg.animationsEnabled = false
+
+        let mgr = WorkspaceManager(
+            config: cfg,
+            driver: driver,
+            parkedJournal: ParkedWindowJournal(journalURL: tempDir.appendingPathComponent("p.json")),
+            sessionStore: WorkspaceSessionStore(sessionURL: tempDir.appendingPathComponent("s.json"))
+        )
+        mgr.updateMonitors([MonitorDescriptor(id: 1, name: "Main", frame: CGRect(x: 0, y: 0, width: 1440, height: 900))])
+
+        let w1 = WindowMetadata(windowId: 1, pid: 10, bundleId: "a", appName: "A", title: "A", currentFrame: CGRect(x: 0, y: 30, width: 600, height: 600))
+        mgr.reconcileWindows([w1])
+        mgr.toggleMonocle(fullBleed: false)
+        XCTAssertEqual(mgr.workspaces[1]?.monocleMode, .barVisible)
+
+        // Open a floating dialog + a new tiled window while in monocle mode
+        let dialog = WindowMetadata(windowId: 2, pid: 10, bundleId: "a", appName: "A", title: "Save", subrole: "AXDialog", isResizable: false, currentFrame: CGRect(x: 300, y: 200, width: 420, height: 260))
+        let w3 = WindowMetadata(windowId: 3, pid: 30, bundleId: "c", appName: "C", title: "New Terminal", currentFrame: CGRect(x: 100, y: 100, width: 600, height: 500))
+        mgr.reconcileWindows([w1, dialog, w3])
+
+        XCTAssertFalse(mgr.windows[2]?.isParked ?? true, "Floating dialog must stay visible above monocle window")
+        XCTAssertFalse(mgr.windows[3]?.isParked ?? true, "Newly opened tiled window must promote to monocle stage instead of parking")
+        XCTAssertEqual(mgr.workspaces[1]?.monocleWindowId, 3)
+    }
+
+    func testBug4And5_MonitorUnplugParksOrphansAndCrossMonitorMoveNeverSwapsWorkspaces() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let driver = MockWindowDriver()
+        var cfg = HyperConfig.withOmarchyDefaults()
+        cfg.animationsEnabled = false
+
+        let mgr = WorkspaceManager(
+            config: cfg,
+            driver: driver,
+            parkedJournal: ParkedWindowJournal(journalURL: tempDir.appendingPathComponent("p.json")),
+            sessionStore: WorkspaceSessionStore(sessionURL: tempDir.appendingPathComponent("s.json"))
+        )
+        let mon1 = MonitorDescriptor(id: 1, name: "Left", frame: CGRect(x: 0, y: 0, width: 1440, height: 900))
+        let mon2 = MonitorDescriptor(id: 2, name: "Right", frame: CGRect(x: 1440, y: 0, width: 1920, height: 1080))
+        mgr.updateMonitors([mon1, mon2])
+
+        let w1 = WindowMetadata(windowId: 1, pid: 10, bundleId: "a", appName: "A", title: "A", currentFrame: CGRect(x: 100, y: 100, width: 600, height: 600))
+        let w2 = WindowMetadata(windowId: 2, pid: 20, bundleId: "b", appName: "B", title: "B", currentFrame: CGRect(x: 200, y: 100, width: 600, height: 600))
+        mgr.reconcileWindows([w1, w2])
+
+        // Bug 5A: Move w2 right onto EMPTY Monitor 2 -> w2 must physically tile onto Monitor 2 (x >= 1440)!
+        mgr.focusSpecificWindow(2)
+        mgr.swapFocusedWindow(in: .right)
+        XCTAssertEqual(mgr.windows[2]?.workspaceId, 2)
+        XCTAssertGreaterThanOrEqual(driver.appliedFrames[2]?.minX ?? 0, 1440)
+        XCTAssertEqual(mgr.activeWorkspaceByMonitor[1], 1)
+        XCTAssertEqual(mgr.activeWorkspaceByMonitor[2], 2)
+
+        // Bug 5B: Move w1 right onto OCCUPIED Monitor 2 -> w1 joins Monitor 2 WITHOUT swapping Monitor 1 & 2 workspaces!
+        mgr.focusSpecificWindow(1)
+        mgr.swapFocusedWindow(in: .right)
+        XCTAssertEqual(mgr.windows[1]?.workspaceId, 2)
+        XCTAssertEqual(mgr.activeWorkspaceByMonitor[1], 1, "Monitor 1 must stay on Workspace 1")
+        XCTAssertEqual(mgr.activeWorkspaceByMonitor[2], 2, "Monitor 2 must stay on Workspace 2")
+
+        // Bug 4: Unplug Monitor 2 -> windows on Workspace 2 must immediately park at Monitor 1's 1px corner!
+        mgr.updateMonitors([mon1])
+        XCTAssertTrue(mgr.windows[1]?.isParked ?? false)
+        XCTAssertTrue(mgr.windows[2]?.isParked ?? false)
+        XCTAssertEqual(driver.parkedPositions[1], CGPoint(x: 1439, y: 899))
+        XCTAssertEqual(driver.parkedPositions[2], CGPoint(x: 1439, y: 899))
+    }
+
+    func testBug6_7_8_9_AndHysteresis() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let driver = MockWindowDriver()
+        let sessionURL = tempDir.appendingPathComponent("s.json")
+        var cfg = HyperConfig.withOmarchyDefaults()
+        cfg.animationsEnabled = false
+
+        // Bug 7: Zero monitors before Accessibility granted must never crash on DTO queries or dispatches
+        let mgr = WorkspaceManager(
+            config: cfg,
+            driver: driver,
+            parkedJournal: ParkedWindowJournal(journalURL: tempDir.appendingPathComponent("p.json")),
+            sessionStore: WorkspaceSessionStore(sessionURL: sessionURL)
+        )
+        XCTAssertEqual(mgr.workspaceDTOs().count, 9)
+        XCTAssertTrue(mgr.monitorDTOs().isEmpty)
+        mgr.dispatch(.workspace(2))
+        mgr.dispatch(.cycleLayout)
+
+        // Bug 8: Duplicate window IDs in scan must never trap
+        mgr.updateMonitors([MonitorDescriptor(id: 1, name: "Main", frame: CGRect(x: 0, y: 0, width: 1440, height: 900))])
+        let w1 = WindowMetadata(windowId: 7, pid: 10, bundleId: "a", appName: "A", title: "A", currentFrame: CGRect(x: 50, y: 50, width: 500, height: 500))
+        let w2 = WindowMetadata(windowId: 8, pid: 20, bundleId: "b", appName: "B", title: "B", currentFrame: CGRect(x: 50, y: 50, width: 500, height: 500))
+        mgr.reconcileWindows([w1, w1, w2, w2])
+        XCTAssertEqual(mgr.windows.count, 2)
+
+        // Bug 6: Rescue parked windows brings hidden-workspace windows onto current workspace WITHOUT freezing sessionStore
+        mgr.focusSpecificWindow(8)
+        mgr.moveFocusedWindow(toWorkspace: 4, followFocus: false)
+        XCTAssertTrue(mgr.windows[8]?.isParked ?? false)
+        mgr.dispatch(.restoreParked)
+        XCTAssertFalse(mgr.windows[8]?.isParked ?? true)
+        XCTAssertEqual(mgr.windows[8]?.workspaceId, 1)
+
+        // Session store must still record subsequent moves!
+        mgr.focusSpecificWindow(8)
+        mgr.moveFocusedWindow(toWorkspace: 5, followFocus: false)
+        let savedAfterRescue = WorkspaceSessionStore(sessionURL: sessionURL).initialSnapshot
+        XCTAssertEqual(savedAfterRescue?.windows.first(where: { $0.windowId == 8 })?.workspaceId, 5)
+
+        // Bug 9 & ConfigFileUpdater: Theme change updates default config borders across reloads & persists toggles
+        let confURL = tempDir.appendingPathComponent("hypermac.conf")
+        try HyperConfig.defaultConfigTemplate.write(to: confURL, atomically: true, encoding: .utf8)
+        XCTAssertTrue(ConfigFileUpdater.updateSectionKey(section: "theme", key: "name", value: "gruvbox", in: confURL))
+        XCTAssertTrue(ConfigFileUpdater.updateSectionKey(section: "bar", key: "floating_pills", value: "true", in: confURL))
+        let reparsed = HyprlangParser().parseFile(at: confURL)
+        XCTAssertEqual(reparsed.config.general.activeBorder, OmarchyTheme.gruvbox.activeBorder)
+        XCTAssertTrue(reparsed.config.bar.floatingPills)
+
+        // Top-edge menu bar hysteresis: enters at y <= 3, stays yielding at y = 20, exits only past y > 44
+        let frames = [CGRect(x: 0, y: 0, width: 1440, height: 900)]
+        let enter = InputEventTap.evaluateTopEdgeHysteresis(currentlyYielding: false, cursorQuartz: CGPoint(x: 200, y: 2), monitorFrames: frames)
+        XCTAssertTrue(enter)
+        let holdMenu = InputEventTap.evaluateTopEdgeHysteresis(currentlyYielding: true, cursorQuartz: CGPoint(x: 200, y: 22), monitorFrames: frames)
+        XCTAssertTrue(holdMenu, "Top bar must remain hidden while user interacts with Mac menu bar at y=22")
+        let exitMenu = InputEventTap.evaluateTopEdgeHysteresis(currentlyYielding: true, cursorQuartz: CGPoint(x: 200, y: 50), monitorFrames: frames)
+        XCTAssertFalse(exitMenu)
+    }
+
+    // MARK: - 7. Second-Round QA Regression Suite (All 6 Remaining Edge Cases)
+
+    func testRound2_1_UnplugMonitorClampsFloatingAndQuitRestoredWindowsOntoConnectedDisplay() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let driver = MockWindowDriver()
+        var cfg = HyperConfig.withOmarchyDefaults()
+        cfg.animationsEnabled = false
+
+        let mgr = WorkspaceManager(
+            config: cfg,
+            driver: driver,
+            parkedJournal: ParkedWindowJournal(journalURL: tempDir.appendingPathComponent("p.json")),
+            sessionStore: WorkspaceSessionStore(sessionURL: tempDir.appendingPathComponent("s.json"))
+        )
+        let mon1 = MonitorDescriptor(id: 1, name: "Built-in", frame: CGRect(x: 0, y: 0, width: 1440, height: 900))
+        let mon2 = MonitorDescriptor(id: 2, name: "External", frame: CGRect(x: 1440, y: 0, width: 1920, height: 1080))
+        mgr.updateMonitors([mon1, mon2])
+
+        // Place a tiled window + a floating window on Monitor 2 (Workspace 2, x >= 1440)
+        let wTiled = WindowMetadata(windowId: 201, pid: 10, bundleId: "a", appName: "A", title: "TiledOnExt", currentFrame: CGRect(x: 1600, y: 100, width: 900, height: 700))
+        let wFloat = WindowMetadata(windowId: 202, pid: 20, bundleId: "b", appName: "B", title: "FloatOnExt", subrole: "AXDialog", isResizable: false, currentFrame: CGRect(x: 1900, y: 220, width: 500, height: 360))
+        mgr.reconcileWindows([wTiled, wFloat])
+        XCTAssertEqual(mgr.windows[201]?.workspaceId, 2)
+        XCTAssertEqual(mgr.windows[202]?.workspaceId, 2)
+
+        // Unplug Monitor 2 -> both windows park on Monitor 1, and their saved restore/floating coordinates clamp onto Monitor 1!
+        mgr.updateMonitors([mon1])
+        XCTAssertTrue(mgr.windows[201]?.isParked ?? false)
+        XCTAssertTrue(mgr.windows[202]?.isParked ?? false)
+
+        // Switch Monitor 1 to Workspace 2 -> floating window must open ON Monitor 1 (0..1440), NOT off-screen at x=1900!
+        mgr.switchWorkspace(to: 2)
+        let floatApplied = try XCTUnwrap(driver.appliedFrames[202])
+        XCTAssertTrue(mon1.frame.contains(CGPoint(x: floatApplied.midX, y: floatApplied.midY)), "Floating window must clamp onto connected display, got \(floatApplied)")
+
+        // Switch back to Workspace 1 (parking Workspace 2) and quit HyperMac -> restored frames must lie ON Monitor 1!
+        mgr.switchWorkspace(to: 1)
+        mgr.restoreAllParkedWindowsOnExit()
+        let restoredTiled = try XCTUnwrap(driver.appliedFrames[201])
+        let restoredFloat = try XCTUnwrap(driver.appliedFrames[202])
+        XCTAssertTrue(mon1.frame.contains(CGPoint(x: restoredTiled.midX, y: restoredTiled.midY)), "Quit-restored tiled window must be on Monitor 1, got \(restoredTiled)")
+        XCTAssertTrue(mon1.frame.contains(CGPoint(x: restoredFloat.midX, y: restoredFloat.midY)), "Quit-restored floating window must be on Monitor 1, got \(restoredFloat)")
+    }
+
+    func testRound2_2_ReopenMinimizedWindowFromAnotherWorkspaceInBothEventOrders() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        var cfg = HyperConfig.withOmarchyDefaults()
+        cfg.animationsEnabled = false
+        let mon1 = MonitorDescriptor(id: 1, name: "Main", frame: CGRect(x: 0, y: 0, width: 1440, height: 900))
+
+        // Order A: `reconcileWindows` arrives FIRST when un-minimizing (simulated driver omits minimized window)
+        do {
+            let driver = MockWindowDriver()
+            let mgr = WorkspaceManager(
+                config: cfg,
+                driver: driver,
+                parkedJournal: ParkedWindowJournal(journalURL: tempDir.appendingPathComponent("pA.json")),
+                sessionStore: WorkspaceSessionStore(sessionURL: tempDir.appendingPathComponent("sA.json"))
+            )
+            mgr.updateMonitors([mon1])
+            let w1 = WindowMetadata(windowId: 10, pid: 100, bundleId: "app.a", appName: "A", title: "Doc", currentFrame: CGRect(x: 50, y: 50, width: 600, height: 600))
+            let w5 = WindowMetadata(windowId: 50, pid: 500, bundleId: "app.b", appName: "B", title: "Term", currentFrame: CGRect(x: 50, y: 50, width: 600, height: 600))
+            driver.windows = [w1, w5]
+            mgr.reconcileWindows(driver.windows)
+            mgr.focusSpecificWindow(50)
+            mgr.moveFocusedWindow(toWorkspace: 5, followFocus: false)
+
+            // Minimize w1 on Workspace 1, then go to Workspace 5
+            driver.windows = [w5]
+            mgr.reconcileWindows(driver.windows)
+            mgr.switchWorkspace(to: 5)
+            XCTAssertEqual(mgr.currentActiveWorkspaceId(), 5)
+
+            // Reopen w1: reconcileWindows arrives FIRST
+            driver.windows = [w1, w5]
+            mgr.reconcileWindows(driver.windows)
+            XCTAssertEqual(mgr.currentActiveWorkspaceId(), 1, "Reopening minimized window must bring user back to Workspace 1")
+            XCTAssertFalse(mgr.windows[10]?.isParked ?? true)
+            XCTAssertEqual(mgr.focusedWindowId, 10)
+        }
+
+        // Order B: `handleExternalWindowActivated` arrives FIRST (immediately after switchWorkspace with zero sleep!)
+        do {
+            let driver = MockWindowDriver()
+            let mgr = WorkspaceManager(
+                config: cfg,
+                driver: driver,
+                parkedJournal: ParkedWindowJournal(journalURL: tempDir.appendingPathComponent("pB.json")),
+                sessionStore: WorkspaceSessionStore(sessionURL: tempDir.appendingPathComponent("sB.json"))
+            )
+            mgr.updateMonitors([mon1])
+            let w1 = WindowMetadata(windowId: 11, pid: 101, bundleId: "app.a", appName: "A", title: "Doc", currentFrame: CGRect(x: 50, y: 50, width: 600, height: 600))
+            let w5 = WindowMetadata(windowId: 51, pid: 501, bundleId: "app.b", appName: "B", title: "Term", currentFrame: CGRect(x: 50, y: 50, width: 600, height: 600))
+            driver.windows = [w1, w5]
+            mgr.reconcileWindows(driver.windows)
+            mgr.focusSpecificWindow(51)
+            mgr.moveFocusedWindow(toWorkspace: 5, followFocus: false)
+
+            // Minimize w1, switch to Workspace 5, then fire handleExternalWindowActivated FIRST
+            driver.windows = [w5]
+            mgr.reconcileWindows(driver.windows)
+            mgr.switchWorkspace(to: 5)
+
+            driver.windows = [w1, w5]
+            mgr.handleExternalWindowActivated(windowId: 11, pid: 101)
+            XCTAssertEqual(mgr.currentActiveWorkspaceId(), 1, "External focus before scan must switch to Workspace 1 and unpark")
+            XCTAssertFalse(mgr.windows[11]?.isParked ?? true)
+            XCTAssertEqual(mgr.focusedWindowId, 11)
+        }
+
+        // Order C: Explicit AX `minimizedWindowIds` tracking path
+        do {
+            let driver = MockWindowDriver()
+            let mgr = WorkspaceManager(
+                config: cfg,
+                driver: driver,
+                parkedJournal: ParkedWindowJournal(journalURL: tempDir.appendingPathComponent("pC.json")),
+                sessionStore: WorkspaceSessionStore(sessionURL: tempDir.appendingPathComponent("sC.json"))
+            )
+            mgr.updateMonitors([mon1])
+            let w1 = WindowMetadata(windowId: 12, pid: 102, bundleId: "app.a", appName: "A", title: "Doc", currentFrame: CGRect(x: 50, y: 50, width: 600, height: 600))
+            mgr.reconcileWindows([w1])
+            mgr.reconcileWindows(WindowScanResult(windows: [], minimizedWindowIds: [12]))
+            XCTAssertTrue(mgr.windows[12]?.isMinimized ?? false)
+
+            mgr.switchWorkspace(to: 5)
+            mgr.reconcileWindows(WindowScanResult(windows: [w1], minimizedWindowIds: []))
+            XCTAssertEqual(mgr.currentActiveWorkspaceId(), 1)
+            XCTAssertFalse(mgr.windows[12]?.isMinimized ?? true)
+            XCTAssertFalse(mgr.windows[12]?.isParked ?? true)
+        }
+    }
+
+    func testRound2_3_ChoosingWorkspaceLayoutDoesNotChangeOtherWorkspaces() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let driver = MockWindowDriver()
+        var cfg = HyperConfig.withOmarchyDefaults()
+        cfg.animationsEnabled = false
+
+        let mgr = WorkspaceManager(
+            config: cfg,
+            driver: driver,
+            parkedJournal: ParkedWindowJournal(journalURL: tempDir.appendingPathComponent("p.json")),
+            sessionStore: WorkspaceSessionStore(sessionURL: tempDir.appendingPathComponent("s.json"))
+        )
+        mgr.updateMonitors([MonitorDescriptor(id: 1, name: "Main", frame: CGRect(x: 0, y: 0, width: 1440, height: 900))])
+
+        // Pick Master on Workspace 1, then toggle dimming / applyConfig
+        mgr.setActiveWorkspaceLayout(.master)
+        XCTAssertEqual(mgr.workspaces[1]?.layoutKind, .master)
+        XCTAssertEqual(mgr.workspaces[2]?.layoutKind, .dwindle)
+
+        cfg.decoration.dimInactive = true
+        mgr.applyConfig(cfg)
+
+        XCTAssertEqual(mgr.workspaces[1]?.layoutKind, .master)
+        for wsId in 2...9 {
+            XCTAssertEqual(mgr.workspaces[wsId]?.layoutKind, .dwindle, "Workspace \(wsId) must stay dwindle")
+        }
+    }
+
+    func testRound2_4_SwitchingBrowserTabUpdatesTopBarWindowTitleImmediately() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let driver = MockWindowDriver()
+        var cfg = HyperConfig.withOmarchyDefaults()
+        cfg.animationsEnabled = false
+
+        let mgr = WorkspaceManager(
+            config: cfg,
+            driver: driver,
+            parkedJournal: ParkedWindowJournal(journalURL: tempDir.appendingPathComponent("p.json")),
+            sessionStore: WorkspaceSessionStore(sessionURL: tempDir.appendingPathComponent("s.json"))
+        )
+        mgr.updateMonitors([MonitorDescriptor(id: 1, name: "Main", frame: CGRect(x: 0, y: 0, width: 1440, height: 900))])
+
+        var tab1 = WindowMetadata(windowId: 77, pid: 300, bundleId: "com.apple.Safari", appName: "Safari", title: "Tab One", currentFrame: CGRect(x: 10, y: 40, width: 1420, height: 850))
+        mgr.reconcileWindows([tab1])
+        XCTAssertEqual(mgr.focusedClientDTO()?.title, "Tab One")
+
+        var stateChangedCalls = 0
+        mgr.onStateChanged = { stateChangedCalls += 1 }
+
+        tab1.title = "Tab Two — PR Review"
+        mgr.reconcileWindows([tab1])
+
+        XCTAssertEqual(stateChangedCalls, 1, "onStateChanged must fire when window title changes so Top Bar updates immediately")
+        XCTAssertEqual(mgr.focusedClientDTO()?.title, "Tab Two — PR Review")
+    }
+
+    func testRound2_5_AllDisplaysBrieflyDisappearPreservesActiveWorkspace() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let driver = MockWindowDriver()
+        let mgr = WorkspaceManager(
+            config: .withOmarchyDefaults(),
+            driver: driver,
+            parkedJournal: ParkedWindowJournal(journalURL: tempDir.appendingPathComponent("p.json")),
+            sessionStore: WorkspaceSessionStore(sessionURL: tempDir.appendingPathComponent("s.json"))
+        )
+        let mon1 = MonitorDescriptor(id: 1, name: "Built-in Retina Display", frame: CGRect(x: 0, y: 0, width: 1440, height: 900))
+        mgr.updateMonitors([mon1])
+        mgr.switchWorkspace(to: 5)
+        XCTAssertEqual(mgr.currentActiveWorkspaceId(), 5)
+
+        // All displays briefly vanish (e.g. sleep/wake or DisplayPort link reset), then reconnect
+        mgr.updateMonitors([])
+        mgr.updateMonitors([mon1])
+        XCTAssertEqual(mgr.currentActiveWorkspaceId(), 5, "Display must resume on Workspace 5 after transient 0-display state")
+    }
+
+    func testRound2_6_MidScanWindowTimeoutPreservesWindowAndParkedRescueRecord() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let journal = ParkedWindowJournal(journalURL: tempDir.appendingPathComponent("p.json"))
+        let driver = MockWindowDriver()
+        var cfg = HyperConfig.withOmarchyDefaults()
+        cfg.animationsEnabled = false
+
+        let mgr = WorkspaceManager(
+            config: cfg,
+            driver: driver,
+            parkedJournal: journal,
+            sessionStore: WorkspaceSessionStore(sessionURL: tempDir.appendingPathComponent("s.json"))
+        )
+        mgr.updateMonitors([MonitorDescriptor(id: 1, name: "Main", frame: CGRect(x: 0, y: 0, width: 1440, height: 900))])
+
+        // Two windows of the SAME app (PID 500); move wB to Workspace 3 (parked)
+        let wA = WindowMetadata(windowId: 901, pid: 500, bundleId: "com.mitchellh.ghostty", appName: "Ghostty", title: "A", currentFrame: CGRect(x: 10, y: 40, width: 700, height: 800))
+        let wB = WindowMetadata(windowId: 902, pid: 500, bundleId: "com.mitchellh.ghostty", appName: "Ghostty", title: "B", currentFrame: CGRect(x: 720, y: 40, width: 700, height: 800))
+        mgr.reconcileWindows([wA, wB])
+        mgr.focusSpecificWindow(902)
+        mgr.moveFocusedWindow(toWorkspace: 3, followFocus: false)
+        XCTAssertNotNil(journal.parkedRecord(for: 902))
+
+        // Mid-scan timeout: wA succeeded, wB timed out on readFrame (`unresponsiveWindowIds: [902]`)
+        mgr.reconcileWindows(WindowScanResult(windows: [wA], unresponsiveWindowIds: [902]))
+        XCTAssertEqual(mgr.windows[902]?.workspaceId, 3)
+        XCTAssertNotNil(journal.parkedRecord(for: 902), "Mid-scan window timeout must preserve parked rescue record")
     }
 }
