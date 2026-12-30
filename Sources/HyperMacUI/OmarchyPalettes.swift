@@ -95,11 +95,12 @@ public enum TerminalResolver {
 public struct LauncherEntry: Identifiable, Equatable {
     public enum Kind: Equatable {
         case openWindow(windowId: UInt32, workspaceId: Int)
-        case application(url: URL)
+        case application(url: URL, isAlreadyRunning: Bool)
     }
 
     public var id: String
     public var title: String
+    public var matchText: String
     public var subtitle: String
     public var badge: String
     public var kind: Kind
@@ -197,50 +198,78 @@ final class LauncherViewModel: ObservableObject {
     @Published var selectedIndex: Int = 0
 
     var allEntries: [LauncherEntry] = []
+    private var lastOpenClients: [ClientInfoDTO] = []
 
-    func reloadEntries(openClients: [ClientInfoDTO], cachedApps: [URL]) {
+    func reloadEntries(openClients: [ClientInfoDTO], cachedApps: [URL], preserveQuery: Bool = false) {
+        self.lastOpenClients = openClients
         var entries: [LauncherEntry] = []
 
+        let runningAppNamesLower = Set(openClients.map { $0.appName.lowercased() })
+
+        // Plain app name ("Ghostty", "Safari", "Finder") -> selecting opens a new window in the current workspace
+        for url in cachedApps {
+            let name = url.deletingPathExtension().lastPathComponent
+            let isOpen = runningAppNamesLower.contains(name.lowercased())
+            entries.append(LauncherEntry(
+                id: "app-\(url.path)",
+                title: name,
+                matchText: name,
+                subtitle: url.deletingLastPathComponent().path,
+                badge: "APP",
+                kind: .application(url: url, isAlreadyRunning: isOpen)
+            ))
+        }
+
+        // Open windows ("Ghostty — <window title>" [WS 1]) -> selecting jumps to that workspace & focuses that window
         for client in openClients {
             let label = client.title.isEmpty ? client.appName : "\(client.appName) — \(client.title)"
             let wsLabel = client.workspaceId == 0 ? "SCRATCH" : "WS \(client.workspaceId)"
             entries.append(LauncherEntry(
                 id: "win-\(client.windowId)",
                 title: label,
+                matchText: label,
                 subtitle: client.bundleId,
                 badge: wsLabel,
                 kind: .openWindow(windowId: client.windowId, workspaceId: client.workspaceId)
             ))
         }
 
-        for url in cachedApps {
-            let name = url.deletingPathExtension().lastPathComponent
-            entries.append(LauncherEntry(
-                id: "app-\(url.path)",
-                title: name,
-                subtitle: url.deletingLastPathComponent().path,
-                badge: "APP",
-                kind: .application(url: url)
-            ))
-        }
-
         self.allEntries = entries
-        self.query = ""
+        if !preserveQuery {
+            self.query = ""
+        }
         recomputeFiltered()
+    }
+
+    func updateCachedAppsIfOpen(_ cachedApps: [URL]) {
+        reloadEntries(openClients: lastOpenClients, cachedApps: cachedApps, preserveQuery: true)
     }
 
     func recomputeFiltered() {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
-            filtered = Array(allEntries.prefix(30))
+            let openWins = allEntries.filter {
+                if case .openWindow = $0.kind { return true }
+                return false
+            }
+            let apps = allEntries.filter {
+                if case .application = $0.kind { return true }
+                return false
+            }
+            filtered = Array((openWins + apps).prefix(35))
         } else {
             let scored: [(LauncherEntry, Int)] = allEntries.compactMap { item in
-                let s1 = FuzzyScorer.score(query: trimmed, candidate: item.title) ?? 0
-                let s2 = (FuzzyScorer.score(query: trimmed, candidate: item.subtitle) ?? 0) / 2
-                let best = max(s1, s2)
+                var s1 = FuzzyScorer.score(query: trimmed, candidate: item.matchText) ?? 0
+                if case .application = item.kind, s1 > 0 {
+                    // Keep the plain App entry ("Ghostty") ranked cleanly at the top above long window titles
+                    s1 += 12
+                }
+                let s2 = FuzzyScorer.score(query: trimmed, candidate: item.title) ?? 0
+                let s3 = (FuzzyScorer.score(query: trimmed, candidate: item.subtitle) ?? 0) / 2
+                let best = max(s1, max(s2, s3))
                 return best > 0 ? (item, best) : nil
             }
-            filtered = scored.sorted(by: { $0.1 > $1.1 }).prefix(25).map(\.0)
+            filtered = scored.sorted(by: { $0.1 > $1.1 }).prefix(30).map(\.0)
         }
         selectedIndex = 0
     }
@@ -281,7 +310,8 @@ struct OmarchyLauncherView: View {
 
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(spacing: 3) {
+                    // Eager VStack + stable item.id (never `.id(idx)` inside LazyVStack, which freezes recycled row labels!)
+                    VStack(spacing: 3) {
                         ForEach(Array(vm.filtered.enumerated()), id: \.element.id) { idx, item in
                             let isSelected = (idx == vm.selectedIndex)
                             Button(action: { onCommit(item) }) {
@@ -309,13 +339,15 @@ struct OmarchyLauncherView: View {
                                 )
                             }
                             .buttonStyle(.plain)
-                            .id(idx)
+                            .id(item.id)
                         }
                     }
                     .padding(8)
                 }
                 .onChange(of: vm.selectedIndex) { _, newIdx in
-                    proxy.scrollTo(newIdx, anchor: .center)
+                    if vm.filtered.indices.contains(newIdx) {
+                        proxy.scrollTo(vm.filtered[newIdx].id, anchor: .center)
+                    }
                 }
             }
         }
@@ -505,6 +537,7 @@ public final class OmarchyPaletteController {
     private var lastAppScanTime: TimeInterval = 0
 
     public var onFocusWindow: ((UInt32) -> Void)?
+    public var onLaunchOrSpawnApp: ((URL) -> Void)?
 
     public init(themeManager: UnifiedThemeManager) {
         self.themeManager = themeManager
@@ -545,8 +578,12 @@ public final class OmarchyPaletteController {
                 }
             }
             found.sort { $0.lastPathComponent.localizedCaseInsensitiveCompare($1.lastPathComponent) == .orderedAscending }
-            DispatchQueue.main.async {
-                self?.cachedAppURLs = found
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.cachedAppURLs = found
+                if self.launcherPanel?.isVisible == true {
+                    self.launcherVM.updateCachedAppsIfOpen(found)
+                }
             }
         }
     }
@@ -561,6 +598,12 @@ public final class OmarchyPaletteController {
         launcherVM.reloadEntries(openClients: openClients, cachedApps: cachedAppURLs)
 
         let panel = ensureLauncherPanel()
+        // Mount a fresh NSHostingView on open so TextField focus & SwiftUI row state are crisp every time
+        panel.contentView = NSHostingView(rootView: OmarchyLauncherView(
+            vm: launcherVM,
+            themeManager: themeManager,
+            onCommit: { [weak self] entry in self?.commitLauncherEntry(entry) }
+        ))
         centerPanelOnActiveScreen(panel)
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
@@ -575,6 +618,12 @@ public final class OmarchyPaletteController {
         menuVM.reset(rootItems: rootItems)
 
         let panel = ensureMenuPanel()
+        // Mount a fresh NSHostingView on open so TextField focus & SwiftUI row state are crisp every time
+        panel.contentView = NSHostingView(rootView: OmarchyLauncherView(
+            vm: launcherVM,
+            themeManager: themeManager,
+            onCommit: { [weak self] entry in self?.commitLauncherEntry(entry) }
+        ))
         centerPanelOnActiveScreen(panel)
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
@@ -629,7 +678,11 @@ public final class OmarchyPaletteController {
         switch entry.kind {
         case .openWindow(let wid, _):
             onFocusWindow?(wid)
-        case .application(let url):
+        case .application(let url, _):
+            if let handler = onLaunchOrSpawnApp {
+                handler(url)
+                return
+            }
             if url.lastPathComponent.lowercased() == "finder.app" {
                 TerminalResolver.openFinderWindow()
                 return

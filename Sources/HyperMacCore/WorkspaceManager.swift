@@ -108,6 +108,9 @@ public final class WorkspaceManager {
     private var lastKnownWorkspaceByMonitorId: [UInt32: Int] = [:]
     private var lastKnownWorkspaceByMonitorName: [String: Int] = [:]
     private var explicitWorkspaceLayouts: Set<Int> = []
+    private var pendingSpawnWorkspaceByPid: [Int32: (workspaceId: Int, expiresAt: TimeInterval)] = [:]
+    private var lastFocusedWindowPid: Int32?
+    private var recentlyClosedVisibleWindowByPid: [Int32: TimeInterval] = [:]
 
     private struct ActiveDragSession {
         var windowId: UInt32
@@ -120,6 +123,10 @@ public final class WorkspaceManager {
 
     /// Fired whenever workspaces, windows, focus, or animations mutate (used by Top Bar and demand-driven Metal renderer).
     public var onStateChanged: (() -> Void)?
+    /// Fired when a window closes and leaves the current active workspace with zero visible windows (so HyperMac can drop key focus from parked apps).
+    public var onActiveWorkspaceBecameEmpty: (() -> Void)?
+    /// Fired when an intra-app focus shift to a parked window implies an active-workspace window of that PID may have just closed.
+    public var onRequestImmediateRescan: (() -> Void)?
 
     public init(
         config: HyperConfig,
@@ -215,6 +222,14 @@ public final class WorkspaceManager {
             focusedWindowId = preferredFocusWindow(in: currentActiveWorkspaceId())
         }
         onStateChanged?()
+    }
+
+    /// Suppresses workspace-yanking to existing windows of `pid` on other workspaces while spawning a brand-new window of `pid`
+    /// onto the currently active workspace.
+    public func prepareForNewWindowSpawn(pid: Int32) {
+        let now = ProcessInfo.processInfo.systemUptime
+        suppressExternalFocusUntil = now + 0.85
+        pendingSpawnWorkspaceByPid[pid] = (workspaceId: currentActiveWorkspaceId(), expiresAt: now + 3.0)
     }
 
     public func applyConfig(_ newConfig: HyperConfig) {
@@ -327,6 +342,7 @@ public final class WorkspaceManager {
         var structuralChange = false
         var metadataChanged = false
         var reopenedWindowToActivate: UInt32?
+        var closedVisibleWindow = false
         let isPostBootScan = didCompleteInitialWindowScan
 
         // 1. Reconcile existing tracked windows
@@ -342,8 +358,12 @@ public final class WorkspaceManager {
                 // Keep window & workspace assignment if currently minimized to the Dock
                 if scanResult.minimizedWindowIds.contains(wid) {
                     if !existingWin.isMinimized {
+                        let wasVisible = isWorkspaceVisible(existingWin.workspaceId)
                         existingWin.isMinimized = true
                         windows[wid] = existingWin
+                        if wasVisible {
+                            closedVisibleWindow = true
+                        }
                         if focusedWindowId == wid {
                             focusedWindowId = preferredFocusWindow(in: currentActiveWorkspaceId())
                         }
@@ -354,8 +374,12 @@ public final class WorkspaceManager {
                 // Keep window & parked rescue journal if app is hidden via Cmd+H
                 if scanResult.hiddenPids.contains(pid) {
                     if !existingWin.isAppHidden {
+                        let wasVisible = isWorkspaceVisible(existingWin.workspaceId)
                         existingWin.isAppHidden = true
                         windows[wid] = existingWin
+                        if wasVisible {
+                            closedVisibleWindow = true
+                        }
                         if focusedWindowId == wid {
                             focusedWindowId = preferredFocusWindow(in: currentActiveWorkspaceId())
                         }
@@ -364,7 +388,11 @@ public final class WorkspaceManager {
                     continue
                 }
 
-                // Window was closed or minimized (in drivers that omit minimized windows)
+                // Window was closed (e.g. Cmd+W or red close button)
+                if isWorkspaceVisible(existingWin.workspaceId) {
+                    recentlyClosedVisibleWindowByPid[pid] = ProcessInfo.processInfo.systemUptime + 1.0
+                    closedVisibleWindow = true
+                }
                 removeWindowInternal(wid)
                 structuralChange = true
                 continue
@@ -422,8 +450,14 @@ public final class WorkspaceManager {
 
             let mon = monitorContaining(rect: meta.currentFrame) ?? activeMonitor()
             let defaultWs = activeWorkspaceByMonitor[mon.id] ?? 1
+            let nowUptime = ProcessInfo.processInfo.systemUptime
+            var spawnedHere = false
             let assignedWs: Int
-            if let savedWs = saved?.workspaceId, (0...9).contains(savedWs) {
+            if let pending = pendingSpawnWorkspaceByPid[meta.pid], pending.expiresAt >= nowUptime {
+                pendingSpawnWorkspaceByPid.removeValue(forKey: meta.pid)
+                assignedWs = pending.workspaceId
+                spawnedHere = true
+            } else if let savedWs = saved?.workspaceId, (0...9).contains(savedWs) {
                 assignedWs = savedWs
             } else {
                 assignedWs = policy.targetWorkspace ?? defaultWs
@@ -481,7 +515,7 @@ public final class WorkspaceManager {
                     workspaces[assignedWs] = wsState
                 }
 
-                if rememberedFocusedId == meta.windowId || focusedWindowId == nil || saved == nil {
+                if spawnedHere || rememberedFocusedId == meta.windowId || focusedWindowId == nil || saved == nil {
                     focusedWindowId = meta.windowId
                     workspaces[assignedWs]?.lastFocusedWindowId = meta.windowId
                 }
@@ -503,6 +537,19 @@ public final class WorkspaceManager {
 
         if structuralChange {
             relayoutAllVisibleWorkspaces(animated: true)
+            // When a window closes on the current workspace (e.g. Cmd+W), keep the user on the current workspace
+            // and focus the next remaining window here (or clear focus cleanly if the workspace is now empty)!
+            if closedVisibleWindow && pendingNewWindows.isEmpty {
+                if let nextLocalFocus = preferredFocusWindow(in: currentActiveWorkspaceId()) {
+                    focusWindowInternal(nextLocalFocus, shouldWarp: false)
+                } else {
+                    focusedWindowId = nil
+                    lastFocusedWindowPid = nil
+                    onActiveWorkspaceBecameEmpty?()
+                }
+            } else if let fid = focusedWindowId, let fwin = windows[fid] {
+                lastFocusedWindowPid = fwin.metadata.pid
+            }
             persistSessionSnapshot()
             onStateChanged?()
         } else if metadataChanged {
@@ -511,13 +558,50 @@ public final class WorkspaceManager {
         }
     }
 
-    public func handleExternalWindowActivated(windowId: UInt32, pid: Int32) {
+    public func handleExternalWindowActivated(
+        windowId: UInt32,
+        pid: Int32,
+        source: ExternalFocusSource = .appActivation
+    ) {
+        let now = ProcessInfo.processInfo.systemUptime
         let existingBeforeScan = windows[windowId]
         let isReopeningOrUnknown = (existingBeforeScan == nil || existingBeforeScan?.isMinimized == true || existingBeforeScan?.isAppHidden == true)
 
-        if !isReopeningOrUnknown && ProcessInfo.processInfo.systemUptime < suppressExternalFocusUntil {
+        if !isReopeningOrUnknown && now < suppressExternalFocusUntil {
             return
         }
+
+        // Guard against window-close focus bounce:
+        // When a user presses Cmd+W on Chrome on WS 1 while Chrome ALSO has a parked window on WS 3,
+        // Chrome immediately shifts AXFocusedWindow to its parked WS 3 window before/during destroying the WS 1 window.
+        // Never yank the user to another workspace on an intra-app `.axFocusedWindowChanged` to a parked window
+        // or right after a window of that same PID closed on the visible workspace!
+        if source != .windowDeminiaturized,
+           let existing = existingBeforeScan,
+           !existing.isMinimized,
+           !isWorkspaceVisible(existing.workspaceId) {
+            let pidJustClosedVisibleWin = (recentlyClosedVisibleWindowByPid[pid] ?? 0) >= now
+            let pidWasAlreadyActiveHere = (pid == lastFocusedWindowPid)
+            let pidStillHasVisibleWindowHere = windows.values.contains {
+                $0.metadata.pid == pid && !$0.isHiddenOrMinimized && isWorkspaceVisible($0.workspaceId)
+            }
+
+            if source == .axFocusedWindowChanged || pidJustClosedVisibleWin || pidWasAlreadyActiveHere || pidStillHasVisibleWindowHere {
+                // Keep the other workspace's window parked, rescan to clean up any closed window on the current workspace,
+                // and stay firmly on the current workspace!
+                parkSingleWindow(windowId, on: activeMonitor())
+                if let localSamePid = windows.values.first(where: {
+                    $0.metadata.pid == pid && !$0.isHiddenOrMinimized && isWorkspaceVisible($0.workspaceId)
+                }) {
+                    focusWindowInternal(localSamePid.metadata.windowId, shouldWarp: false)
+                } else if let nextLocal = preferredFocusWindow(in: currentActiveWorkspaceId()) {
+                    focusWindowInternal(nextLocal, shouldWarp: false)
+                }
+                onRequestImmediateRescan?()
+                return
+            }
+        }
+
         if windows[windowId] == nil {
             reconcileWindows(driver.scanWindowSnapshot())
         }
@@ -592,6 +676,7 @@ public final class WorkspaceManager {
             setActiveWorkspaceLayout(current == .dwindle ? .master : .dwindle)
         case .killActive:
             if let fid = focusedWindowId, let win = windows[fid] {
+                recentlyClosedVisibleWindowByPid[win.metadata.pid] = ProcessInfo.processInfo.systemUptime + 1.0
                 driver.closeWindow(fid, pid: win.metadata.pid)
             }
         case .restoreParked:
@@ -625,6 +710,7 @@ public final class WorkspaceManager {
             focusWindowInternal(nextFocus, shouldWarp: config.input.cursorWarp)
         } else {
             focusedWindowId = nil
+            lastFocusedWindowPid = nil
         }
         persistSessionSnapshot()
         onStateChanged?()
@@ -1319,6 +1405,7 @@ public final class WorkspaceManager {
     private func focusWindowInternal(_ windowId: UInt32, shouldWarp: Bool) {
         guard let win = windows[windowId], !win.isHiddenOrMinimized else { return }
         focusedWindowId = windowId
+        lastFocusedWindowPid = win.metadata.pid
         workspaces[win.workspaceId]?.lastFocusedWindowId = windowId
 
         // Bug 3 fix: Focusing a non-floating window on a monocle workspace promotes it onto the monocle stage
@@ -1342,6 +1429,7 @@ public final class WorkspaceManager {
 
     public func focusSpecificWindow(_ windowId: UInt32) {
         guard let win = windows[windowId] else { return }
+        suppressExternalFocusUntil = ProcessInfo.processInfo.systemUptime + 0.45
         if win.workspaceId == Self.scratchpadWorkspaceId {
             if !isScratchpadVisible { isScratchpadVisible = true }
             relayoutAllVisibleWorkspaces(animated: true)
@@ -1349,6 +1437,7 @@ public final class WorkspaceManager {
             switchWorkspace(to: win.workspaceId)
         }
         focusWindowInternal(windowId, shouldWarp: config.input.cursorWarp)
+        suppressExternalFocusUntil = ProcessInfo.processInfo.systemUptime + 0.45
         onStateChanged?()
     }
 

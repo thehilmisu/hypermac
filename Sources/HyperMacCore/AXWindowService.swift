@@ -80,9 +80,15 @@ public extension WindowDriverProtocol {
     }
 }
 
+public enum ExternalFocusSource: Equatable, Sendable {
+    case appActivation
+    case axFocusedWindowChanged
+    case windowDeminiaturized
+}
+
 public final class LiveAXWindowService: WindowDriverProtocol {
     public var onWindowsChanged: (() -> Void)?
-    public var onExternalWindowFocused: ((UInt32, Int32) -> Void)?
+    public var onExternalWindowFocused: ((UInt32, Int32, ExternalFocusSource) -> Void)?
 
     private var elementByWindowId: [UInt32: AXUIElement] = [:]
     private var observersByPid: [Int32: AXObserver] = [:]
@@ -136,7 +142,7 @@ public final class LiveAXWindowService: WindowDriverProtocol {
             self.scanQueue.async { [weak self] in
                 guard let self, let focusedWinId = self.focusedWindowId(for: pid) else { return }
                 DispatchQueue.main.async {
-                    self.onExternalWindowFocused?(focusedWinId, pid)
+                    self.onExternalWindowFocused?(focusedWinId, pid, .appActivation)
                 }
             }
         }
@@ -530,6 +536,88 @@ public final class LiveAXWindowService: WindowDriverProtocol {
         }
     }
 
+    /// Triggers a native "New Window" action inside an already-running macOS app via its Accessibility menu bar
+    /// (works across Ghostty, Kitty, Terminal, Safari, Chrome, Firefox, Cursor/VS Code, Finder, etc. without duplicate Dock processes).
+    @discardableResult
+    public func triggerNewWindowMenuAction(for pid: Int32) -> Bool {
+        guard isAccessibilityTrusted() else { return false }
+        let appElem = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElem, 0.20)
+
+        var menuBarRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appElem, kAXMenuBarAttribute as CFString, &menuBarRef) == .success,
+           let menuBar = menuBarRef {
+            let menuBarElem = menuBar as! AXUIElement
+            if let menuChildren = Self.readChildren(of: menuBarElem) {
+                let targetTitles: Set<String> = [
+                    "new window",
+                    "new os window",
+                    "new finder window"
+                ]
+                for topItem in menuChildren.dropFirst().prefix(4) {
+                    guard let subMenus = Self.readChildren(of: topItem),
+                          let menuPane = subMenus.first,
+                          let items = Self.readChildren(of: menuPane) else { continue }
+
+                    for item in items {
+                        let rawTitle = (Self.readStringResult(item, kAXTitleAttribute).value ?? "")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                            .replacingOccurrences(of: "…", with: "")
+                            .replacingOccurrences(of: "...", with: "")
+                            .lowercased()
+
+                        if targetTitles.contains(rawTitle) {
+                            if let nestedMenus = Self.readChildren(of: item),
+                               let nestedPane = nestedMenus.first,
+                               let nestedItems = Self.readChildren(of: nestedPane),
+                               !nestedItems.isEmpty {
+                                if let cmdNItem = nestedItems.first(where: { Self.isPlainCmdN($0) }) ?? nestedItems.first {
+                                    if AXUIElementPerformAction(cmdNItem, kAXPressAction as CFString) == .success {
+                                        return true
+                                    }
+                                }
+                            }
+                            if AXUIElementPerformAction(item, kAXPressAction as CFString) == .success {
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fallback: synthesize Cmd+N directly to the running PID
+        let src = CGEventSource(stateID: .hidSystemState)
+        if let down = CGEvent(keyboardEventSource: src, virtualKey: 45, keyDown: true),
+           let up = CGEvent(keyboardEventSource: src, virtualKey: 45, keyDown: false) {
+            down.flags = .maskCommand
+            up.flags = .maskCommand
+            down.postToPid(pid)
+            up.postToPid(pid)
+            return true
+        }
+        return false
+    }
+
+    private static func readChildren(of elem: AXUIElement) -> [AXUIElement]? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute as CFString, &ref) == .success else {
+            return nil
+        }
+        return ref as? [AXUIElement]
+    }
+
+    private static func isPlainCmdN(_ item: AXUIElement) -> Bool {
+        guard let ch = readStringResult(item, kAXMenuItemCmdCharAttribute).value,
+              ch.uppercased() == "N" else { return false }
+        var modRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(item, kAXMenuItemCmdModifiersAttribute as CFString, &modRef) == .success,
+           let num = modRef as? NSNumber {
+            return num.intValue == 0
+        }
+        return true
+    }
+
     private func queueForPidLocked(_ pid: Int32) -> DispatchQueue {
         if let existing = perPidQueues[pid] {
             return existing
@@ -559,7 +647,7 @@ public final class LiveAXWindowService: WindowDriverProtocol {
                 AXUIElementGetPid(element, &pidVal)
                 if _AXUIElementGetWindow(element, &wid) == .success, wid != 0 {
                     DispatchQueue.main.async {
-                        service.onExternalWindowFocused?(wid, pidVal)
+                        service.onExternalWindowFocused?(wid, pidVal, .axFocusedWindowChanged)
                     }
                 }
             } else if notifName == (kAXWindowDeminiaturizedNotification as String) {
@@ -569,7 +657,7 @@ public final class LiveAXWindowService: WindowDriverProtocol {
                 let reopenedWid = (_AXUIElementGetWindow(element, &wid) == .success) ? wid : 0
                 DispatchQueue.main.async {
                     if reopenedWid != 0 {
-                        service.onExternalWindowFocused?(reopenedWid, pidVal)
+                        service.onExternalWindowFocused?(reopenedWid, pidVal, .windowDeminiaturized)
                     } else {
                         service.onWindowsChanged?()
                     }

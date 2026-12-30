@@ -34,6 +34,9 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
         try? HyprlangParser.ensureDefaultConfigExists()
         loadConfiguration(isInitialBoot: true)
 
+        // Pre-warm installed application index so first Opt+Space open has all apps cached immediately
+        paletteController.refreshInstalledAppsAsync()
+
         // Populate connected monitor descriptors early so `hypermacctl monitors / workspaces` works even pre-Accessibility
         workspaceManager.updateMonitors(collectMonitorDescriptors())
 
@@ -82,6 +85,17 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
             self.topBarController.updateWorkspaceState(from: self.workspaceManager)
             self.metalCoordinator.requestRender()
         }
+        workspaceManager.onActiveWorkspaceBecameEmpty = {
+            // Take key focus onto HyperMac itself when the current workspace becomes empty so parked windows
+            // of the closed app on other workspaces cannot receive accidental Cmd+W keystrokes!
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        workspaceManager.onRequestImmediateRescan = { [weak self] in
+            guard let self else { return }
+            self.axService.requestAsyncScan(debounceMs: 10) { [weak self] snapshot in
+                self?.workspaceManager.reconcileWindows(snapshot)
+            }
+        }
 
         // Wire Top Bar interactions
         topBarController.onSelectWorkspace = { [weak self] ws in
@@ -97,9 +111,12 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
             self?.presentOmarchyMenu()
         }
 
-        // Wire Launcher focus jump
+        // Wire Launcher focus jump & smart new-window spawning on the current workspace
         paletteController.onFocusWindow = { [weak self] wid in
             self?.workspaceManager.focusSpecificWindow(wid)
+        }
+        paletteController.onLaunchOrSpawnApp = { [weak self] appURL in
+            self?.launchOrSpawnNewWindow(at: appURL)
         }
 
         // Wire off-main-thread AX window scans so slow/beachballing apps never block typing or UI
@@ -109,8 +126,8 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
                 self?.workspaceManager.reconcileWindows(snapshot)
             }
         }
-        axService.onExternalWindowFocused = { [weak self] wid, pid in
-            self?.workspaceManager.handleExternalWindowActivated(windowId: wid, pid: pid)
+        axService.onExternalWindowFocused = { [weak self] wid, pid, source in
+            self?.workspaceManager.handleExternalWindowActivated(windowId: wid, pid: pid, source: source)
         }
         axService.startObservingWorkspaceNotifications()
 
@@ -288,9 +305,19 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
         switch action {
         case .terminal:
             paletteController.dismissAll()
-            TerminalResolver.launchTerminal(preferredSpec: config.preferredTerminal)
+            let trimmed = config.preferredTerminal.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed.lowercased() == "auto" || trimmed.lowercased() == "$terminal" {
+                launchOrSpawnNewWindow(at: TerminalResolver.detectDefaultTerminalAppURL())
+            } else if trimmed.hasSuffix(".app"), FileManager.default.fileExists(atPath: trimmed) {
+                launchOrSpawnNewWindow(at: URL(fileURLWithPath: trimmed))
+            } else {
+                TerminalResolver.launchTerminal(preferredSpec: trimmed)
+            }
         case .finder:
             paletteController.dismissAll()
+            if let finderRun = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == "com.apple.finder" }) {
+                workspaceManager.prepareForNewWindowSpawn(pid: finderRun.processIdentifier)
+            }
             TerminalResolver.openFinderWindow()
         case .exec(let cmd):
             paletteController.dismissAll()
@@ -316,6 +343,44 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
         if ConfigFileUpdater.updateSectionKey(section: section, key: key, value: value) {
             configWatcher?.recordSelfWrite()
         }
+    }
+
+    /// Launches an app if not yet running, OR spawns a brand-new window inside the existing running process
+    /// right onto the current workspace (without yanking focus back to another workspace!).
+    private func launchOrSpawnNewWindow(at appURL: URL) {
+        if appURL.lastPathComponent.lowercased() == "finder.app" {
+            if let finderRun = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == "com.apple.finder" }) {
+                workspaceManager.prepareForNewWindowSpawn(pid: finderRun.processIdentifier)
+            }
+            TerminalResolver.openFinderWindow()
+            return
+        }
+
+        let targetBundleId = Bundle(url: appURL)?.bundleIdentifier
+        let stdPath = appURL.standardizedFileURL.path
+        let running = NSWorkspace.shared.runningApplications.first { app in
+            guard !app.isTerminated else { return false }
+            if let bid = targetBundleId, !bid.isEmpty, app.bundleIdentifier == bid {
+                return true
+            }
+            return app.bundleURL?.standardizedFileURL.path == stdPath
+        }
+
+        if let running {
+            let pid = running.processIdentifier
+            workspaceManager.prepareForNewWindowSpawn(pid: pid)
+            running.activate()
+            axService.triggerNewWindowMenuAction(for: pid)
+            // Trigger an immediate follow-up async scan so the newly spawned window tiles onto the current workspace promptly
+            axService.requestAsyncScan(debounceMs: 90) { [weak self] snapshot in
+                self?.workspaceManager.reconcileWindows(snapshot)
+            }
+            return
+        }
+
+        let cfg = NSWorkspace.OpenConfiguration()
+        cfg.activates = true
+        NSWorkspace.shared.openApplication(at: appURL, configuration: cfg, completionHandler: nil)
     }
 
     private func applyNamedOmarchyTheme(_ query: String) {

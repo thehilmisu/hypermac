@@ -833,4 +833,119 @@ final class HyperMacTests: XCTestCase {
         XCTAssertEqual(mgr.windows[902]?.workspaceId, 3)
         XCTAssertNotNil(journal.parkedRecord(for: 902), "Mid-scan window timeout must preserve parked rescue record")
     }
+
+    func testLauncherListsNewWindowActionAboveExistingWindowsAndSpawnsOnCurrentWorkspace() throws {
+        // 1. Verify LauncherViewModel shows "Ghostty — New Window" (+ NEW) at #1 above existing WS 1 Ghostty windows
+        let vm = LauncherViewModel()
+        let openClients = [
+            ClientInfoDTO(windowId: 101, pid: 500, appName: "Ghostty", bundleId: "com.mitchellh.ghostty", title: "Antigravity CLI", workspaceId: 1, floating: false, sideDocked: false, focused: false, x: 0, y: 0, width: 600, height: 800),
+            ClientInfoDTO(windowId: 102, pid: 500, appName: "Ghostty", bundleId: "com.mitchellh.ghostty", title: "Server Logs", workspaceId: 1, floating: false, sideDocked: false, focused: false, x: 600, y: 0, width: 600, height: 800)
+        ]
+        let apps = [
+            URL(fileURLWithPath: "/Applications/Ghostty.app"),
+            URL(fileURLWithPath: "/Applications/Safari.app")
+        ]
+        vm.reloadEntries(openClients: openClients, cachedApps: apps)
+        vm.query = "ghostty"
+
+        XCTAssertEqual(vm.filtered.count, 3)
+        XCTAssertEqual(vm.filtered[0].title, "Ghostty")
+        XCTAssertEqual(vm.filtered[0].badge, "APP")
+        XCTAssertEqual(vm.filtered[1].badge, "WS 1")
+        XCTAssertEqual(vm.filtered[2].badge, "WS 1")
+
+        // 2. Verify `prepareForNewWindowSpawn(pid:)` keeps user on Workspace 2 and lands the newly spawned window on Workspace 2
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let driver = MockWindowDriver()
+        var cfg = HyperConfig.withOmarchyDefaults()
+        cfg.animationsEnabled = false
+
+        let mgr = WorkspaceManager(
+            config: cfg,
+            driver: driver,
+            parkedJournal: ParkedWindowJournal(journalURL: tempDir.appendingPathComponent("p.json")),
+            sessionStore: WorkspaceSessionStore(sessionURL: tempDir.appendingPathComponent("s.json"))
+        )
+        mgr.updateMonitors([MonitorDescriptor(id: 1, name: "Main", frame: CGRect(x: 0, y: 0, width: 1440, height: 900))])
+
+        let g1 = WindowMetadata(windowId: 101, pid: 500, bundleId: "com.mitchellh.ghostty", appName: "Ghostty", title: "One", currentFrame: CGRect(x: 10, y: 40, width: 700, height: 800))
+        let browser = WindowMetadata(windowId: 201, pid: 600, bundleId: "com.apple.Safari", appName: "Safari", title: "Docs", currentFrame: CGRect(x: 10, y: 40, width: 1400, height: 800))
+        mgr.reconcileWindows([g1, browser])
+        mgr.focusSpecificWindow(201)
+        mgr.moveFocusedWindow(toWorkspace: 2, followFocus: true)
+        XCTAssertEqual(mgr.currentActiveWorkspaceId(), 2)
+
+        // User spawns a new Ghostty window from Workspace 2: activating PID 500 must NOT yank back to Workspace 1,
+        // and the new Ghostty window (103) must tile right onto Workspace 2!
+        mgr.prepareForNewWindowSpawn(pid: 500)
+        mgr.handleExternalWindowActivated(windowId: 101, pid: 500)
+        XCTAssertEqual(mgr.currentActiveWorkspaceId(), 2, "Must not yank user back to Workspace 1 while spawning new window")
+
+        let gNew = WindowMetadata(windowId: 103, pid: 500, bundleId: "com.mitchellh.ghostty", appName: "Ghostty", title: "New Shell", currentFrame: CGRect(x: 100, y: 100, width: 700, height: 600))
+        mgr.reconcileWindows([g1, browser, gNew])
+        XCTAssertEqual(mgr.currentActiveWorkspaceId(), 2)
+        XCTAssertEqual(mgr.windows[103]?.workspaceId, 2, "Newly spawned Ghostty window must tile onto Workspace 2")
+        XCTAssertEqual(mgr.focusedWindowId, 103)
+    }
+
+    func testClosingWindowWithCmdWNeverJumpsToSameAppOnAnotherWorkspace() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let driver = MockWindowDriver()
+        var cfg = HyperConfig.withOmarchyDefaults()
+        cfg.animationsEnabled = false
+
+        let mgr = WorkspaceManager(
+            config: cfg,
+            driver: driver,
+            parkedJournal: ParkedWindowJournal(journalURL: tempDir.appendingPathComponent("p.json")),
+            sessionStore: WorkspaceSessionStore(sessionURL: tempDir.appendingPathComponent("s.json"))
+        )
+        mgr.updateMonitors([MonitorDescriptor(id: 1, name: "Main", frame: CGRect(x: 0, y: 0, width: 1440, height: 900))])
+
+        // Setup: Ghostty (101) on WS 1, Chrome A (301) on WS 3 (parked), Chrome B (302) opened & focused on WS 1
+        let ghostty = WindowMetadata(windowId: 101, pid: 500, bundleId: "com.mitchellh.ghostty", appName: "Ghostty", title: "Shell", currentFrame: CGRect(x: 10, y: 40, width: 700, height: 800))
+        let chromeWS3 = WindowMetadata(windowId: 301, pid: 700, bundleId: "com.google.Chrome", appName: "Google Chrome", title: "AdMob", currentFrame: CGRect(x: 10, y: 40, width: 700, height: 800))
+        driver.windows = [ghostty, chromeWS3]
+        mgr.reconcileWindows(driver.windows)
+        mgr.focusSpecificWindow(301)
+        mgr.moveFocusedWindow(toWorkspace: 3, followFocus: false)
+        XCTAssertEqual(mgr.currentActiveWorkspaceId(), 1)
+
+        // Open new Chrome B (302) on WS 1 and focus it
+        let chromeWS1 = WindowMetadata(windowId: 302, pid: 700, bundleId: "com.google.Chrome", appName: "Google Chrome", title: "New Tab", currentFrame: CGRect(x: 700, y: 40, width: 700, height: 800))
+        driver.windows = [ghostty, chromeWS3, chromeWS1]
+        mgr.reconcileWindows(driver.windows)
+        mgr.focusSpecificWindow(302)
+        XCTAssertEqual(mgr.currentActiveWorkspaceId(), 1)
+        XCTAssertEqual(mgr.focusedWindowId, 302)
+
+        // User closes Chrome B (302) with Cmd+W:
+        // Step 1: Chrome immediately fires kAXFocusedWindowChanged for parked Chrome A (301) on WS 3 BEFORE/AS 302 disappears!
+        Thread.sleep(forTimeInterval: 0.46)
+        mgr.handleExternalWindowActivated(windowId: 301, pid: 700, source: .axFocusedWindowChanged)
+        XCTAssertEqual(mgr.currentActiveWorkspaceId(), 1, "Closing Chrome on WS 1 must NOT jump to parked Chrome on WS 3")
+
+        // Step 2: Reconcile removes closed Chrome B (302) -> stays on WS 1 and focuses Ghostty (101) on WS 1!
+        driver.windows = [ghostty, chromeWS3]
+        mgr.reconcileWindows(driver.windows)
+        XCTAssertEqual(mgr.currentActiveWorkspaceId(), 1)
+        XCTAssertEqual(mgr.focusedWindowId, 101, "Remaining window on WS 1 should receive focus")
+        XCTAssertEqual(driver.focusedWindowId, 101)
+        XCTAssertTrue(mgr.windows[301]?.isParked ?? false, "WS 3 Chrome must remain parked on WS 3")
+
+        // Even if `.appActivation` echoes for Chrome PID 700 right after closing, stay on WS 1!
+        mgr.handleExternalWindowActivated(windowId: 301, pid: 700, source: .appActivation)
+        XCTAssertEqual(mgr.currentActiveWorkspaceId(), 1)
+
+        // Genuine Cmd+Tab from Ghostty (PID 500) to Chrome (PID 700) >1s later MUST still switch to WS 3!
+        Thread.sleep(forTimeInterval: 1.05)
+        mgr.handleExternalWindowActivated(windowId: 301, pid: 700, source: .appActivation)
+        XCTAssertEqual(mgr.currentActiveWorkspaceId(), 3, "Intentional Cmd+Tab to Chrome from another app must still switch to WS 3")
+    }
 }
