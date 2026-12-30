@@ -618,11 +618,20 @@ public final class OmarchyPaletteController {
         menuVM.reset(rootItems: rootItems)
 
         let panel = ensureMenuPanel()
-        // Mount a fresh NSHostingView on open so TextField focus & SwiftUI row state are crisp every time
-        panel.contentView = NSHostingView(rootView: OmarchyLauncherView(
-            vm: launcherVM,
+        panel.contentView = NSHostingView(rootView: OmarchyMenuView(
+            vm: menuVM,
             themeManager: themeManager,
-            onCommit: { [weak self] entry in self?.commitLauncherEntry(entry) }
+            onSelectRow: { [weak self, weak panel] idx in
+                self?.menuVM.selectedIndex = idx
+                if self?.menuVM.activateSelected() == true {
+                    panel?.orderOut(nil)
+                }
+            },
+            onBack: { [weak self, weak panel] in
+                if self?.menuVM.popOrClose() == false {
+                    panel?.orderOut(nil)
+                }
+            }
         ))
         centerPanelOnActiveScreen(panel)
         NSApp.activate(ignoringOtherApps: true)

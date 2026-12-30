@@ -537,7 +537,25 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
             )
         ]
 
+        let loginEnabled = LoginItemManager.isEnabled()
         let systemChildren = [
+            OmarchyMenuItem(
+                icon: "🚀",
+                title: "Start HyperMac at Login",
+                detail: loginEnabled ? "ON → OFF" : "OFF → ON",
+                action: { [weak self] in
+                    let next = !LoginItemManager.isEnabled()
+                    LoginItemManager.setEnabled(next)
+                    self?.toastController.showToast(
+                        title: next ? "Start at Login Enabled" : "Start at Login Disabled",
+                        message: next
+                            ? "HyperMac will launch automatically when you log into macOS."
+                            : "Removed ~/Library/LaunchAgents/com.hypermac.app.plist",
+                        isError: false,
+                        duration: 2.8
+                    )
+                }
+            ),
             OmarchyMenuItem(
                 icon: "🔒",
                 title: "Lock Screen",
