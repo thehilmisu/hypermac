@@ -19,6 +19,7 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
     private let chromeAutohide = SystemChromeAutohideManager()
     private var configWatcher: ConfigWatcher?
     private var ipcServer: UnixSocketServer?
+    private var fastWindowListWatchTimer: DispatchSourceTimer?
     private var periodicWindowScanTimer: Timer?
     private var sigIntSource: DispatchSourceSignal?
     private var sigTermSource: DispatchSourceSignal?
@@ -207,6 +208,21 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
             self.topBarController.updateWorkspaceState(from: self.workspaceManager)
             self.metalCoordinator.requestRender()
         }
+
+        // Ultra-lightweight 350ms WindowServer layer-0 ID watcher (~50µs, zero AX IPC unless window count/IDs change)
+        // so background-opened windows (e.g. Claude running `open screenshot.png` in Preview) dock immediately without clicking!
+        let fastTimer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        fastTimer.schedule(deadline: .now() + .milliseconds(350), repeating: .milliseconds(350))
+        fastTimer.setEventHandler { [weak self] in
+            guard let self else { return }
+            if self.axService.hasLayer0WindowSetChanged() {
+                self.axService.requestAsyncScan(debounceMs: 15) { [weak self] snapshot in
+                    self?.workspaceManager.reconcileWindows(snapshot)
+                }
+            }
+        }
+        fastTimer.resume()
+        self.fastWindowListWatchTimer = fastTimer
 
         periodicWindowScanTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
             guard let self else { return }
@@ -703,6 +719,8 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
         guard !didCleanShutdown else { return }
         didCleanShutdown = true
 
+        fastWindowListWatchTimer?.cancel()
+        fastWindowListWatchTimer = nil
         periodicWindowScanTimer?.invalidate()
         configWatcher?.stop()
         inputTap.stop()

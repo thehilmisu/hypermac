@@ -1172,8 +1172,8 @@ public final class WorkspaceManager {
     }
 
     /// Called when macOS enforces a minimum/maximum window size constraint different from the target tile size
-    /// (e.g. an app with a 715pt minimum width inside a 660pt half-tile): adapts the split ratio so sibling tiles
-    /// shrink without overlapping and syncs `targetFrame` so the Metal focus border matches the window's true width.
+    /// (e.g. Preview.app's ~725pt toolbar inside a 660pt right column): widens that column's split ratio and repositions
+    /// ALL panes in the tree—including `windowId` itself—so every tile in the column aligns flush left & right.
     public func handleObservedActualFrame(windowId: UInt32, actualFrame: CGRect) {
         guard var win = windows[windowId], !win.isParked, !win.isHiddenOrMinimized else { return }
 
@@ -1187,36 +1187,105 @@ public final class WorkspaceManager {
 
         guard win.placement == .tiled else { return }
         let widthExcess = actualFrame.width - win.targetFrame.width
+        let heightExcess = actualFrame.height - win.targetFrame.height
         let wsId = win.workspaceId
 
-        if widthExcess > 4.0, var ws = workspaces[wsId] {
+        if (widthExcess > 4.0 || heightExcess > 4.0), var ws = workspaces[wsId] {
             let mon = monitorShowingOrActive(for: wsId)
             let usable = usableMonitorBounds(for: mon, fullBleed: false)
-            let ratioBump = Double(widthExcess / max(400.0, usable.width))
-            if ratioBump > 0.005 && ratioBump < 0.35 {
-                if ws.layoutKind == .dwindle, let tree = ws.dwindleTree {
-                    let adjusted = tree.adjustingRatio(around: windowId, delta: ratioBump, preferredAxis: .horizontal)
-                    if adjusted != tree {
-                        ws.dwindleTree = adjusted
-                        workspaces[wsId] = ws
-                        // Re-solve sibling frames without re-triggering infinite loops if already close
-                        let gapsIn = CGFloat(config.general.gapsIn)
-                        let gapsOut = CGFloat(config.general.gapsOut)
-                        let canvas = usable.insetBy(dx: gapsOut, dy: gapsOut)
-                        let newFrames = adjusted.computeFrames(in: canvas, gapsIn: gapsIn)
-                        for (otherId, rect) in newFrames where otherId != windowId {
-                            if var otherWin = windows[otherId], !otherWin.isParked {
-                                otherWin.targetFrame = rect
-                                windows[otherId] = otherWin
-                                driver.applyFrame(rect, to: otherId, pid: otherWin.metadata.pid, isFinalSnap: false)
-                            }
+            let gapsOut = CGFloat(config.general.gapsOut)
+            let gapsIn = CGFloat(config.general.gapsIn)
+            let canvas = usable.insetBy(dx: gapsOut, dy: gapsOut)
+            let availableW = max(300.0, canvas.width - gapsIn * 2.0)
+            let availableH = max(240.0, canvas.height - gapsIn * 2.0)
+
+            var didAdjustTree = false
+
+            if ws.layoutKind == .dwindle, var tree = ws.dwindleTree {
+                if widthExcess > 4.0 {
+                    let ratioBump = Double((widthExcess + 2.0) / availableW)
+                    if ratioBump > 0.004 && ratioBump < 0.40 {
+                        let nextTree = tree.adjustingRatio(around: windowId, delta: ratioBump, preferredAxis: .horizontal)
+                        if nextTree != tree {
+                            tree = nextTree
+                            didAdjustTree = true
                         }
                     }
                 }
+                if heightExcess > 4.0 {
+                    let ratioBump = Double((heightExcess + 2.0) / availableH)
+                    if ratioBump > 0.004 && ratioBump < 0.40 {
+                        let nextTree = tree.adjustingRatio(around: windowId, delta: ratioBump, preferredAxis: .vertical)
+                        if nextTree != tree {
+                            tree = nextTree
+                            didAdjustTree = true
+                        }
+                    }
+                }
+                if didAdjustTree {
+                    ws.dwindleTree = tree
+                    workspaces[wsId] = ws
+                }
+            } else if ws.layoutKind == .master, widthExcess > 4.0 {
+                let isMaster = (ws.orderedWindowIds.first == windowId)
+                let delta = Double((widthExcess + 2.0) / availableW) * (isMaster ? 1.0 : -1.0)
+                let nextMfact = min(max(config.master.mfact + delta, 0.20), 0.80)
+                if abs(nextMfact - config.master.mfact) > 0.004 {
+                    config.master.mfact = nextMfact
+                    didAdjustTree = true
+                }
+            }
+
+            if didAdjustTree {
+                var tiledIds: [UInt32] = []
+                var sideDocks: [SideDockItem] = []
+                for wid in ws.orderedWindowIds {
+                    guard let w = windows[wid], !w.isHiddenOrMinimized else { continue }
+                    switch w.placement {
+                    case .tiled:
+                        tiledIds.append(wid)
+                    case .sideDock(let dir):
+                        sideDocks.append(SideDockItem(windowId: wid, side: dir, aspectRatio: w.naturalAspectRatio))
+                    default:
+                        break
+                    }
+                }
+                var activeTree = ws.dwindleTree
+                if let root = activeTree {
+                    for id in root.allWindowIds where !tiledIds.contains(id) {
+                        activeTree = activeTree?.removing(id)
+                    }
+                }
+                let newFrames = LayoutSolver.solveWorkspace(
+                    usableBounds: usable,
+                    layoutKind: ws.layoutKind,
+                    dwindleRoot: activeTree,
+                    orderedTiledIds: tiledIds,
+                    sideDockItems: sideDocks,
+                    config: config
+                )
+                // Reposition ALL tiled panes—INCLUDING `windowId` itself (`isFinalSnap: false` avoids recursive readback loops)
+                // so `windowId` shifts cleanly to the widened column's `minX` and aligns flush with its column siblings!
+                for (id, rect) in newFrames {
+                    if var w = windows[id], !w.isParked {
+                        animator.cancel(windowId: id)
+                        w.targetFrame = rect
+                        windows[id] = w
+                        driver.applyFrame(rect, to: id, pid: w.metadata.pid, isFinalSnap: false)
+                    }
+                }
+                onStateChanged?()
+                return
             }
         }
 
-        win.targetFrame = actualFrame
+        // Fallback when split ratio is already at limit: clamp X/Y inward so window stays inside canvas
+        let mon = monitorShowingOrActive(for: wsId)
+        let clamped = ensureRectOnConnectedMonitors(actualFrame, preferredMonitor: mon)
+        if clamped.origin != actualFrame.origin {
+            driver.applyPositionOnly(clamped.origin, to: windowId, pid: win.metadata.pid)
+        }
+        win.targetFrame = clamped
         windows[windowId] = win
         onStateChanged?()
     }

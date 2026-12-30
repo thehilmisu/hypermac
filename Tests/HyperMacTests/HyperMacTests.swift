@@ -1005,19 +1005,28 @@ final class HyperMacTests: XCTestCase {
         mgr.reconcileWindows([movedGame])
         XCTAssertEqual(mgr.tickAnimations().activeWindowFrame, movedGame.currentFrame)
 
-        // 3. Verify tiled window enforcing a 715pt minimum width on a 1352pt screen adapts sibling split ratio & focus border width
-        let leftTerm = WindowMetadata(windowId: 801, pid: 910, bundleId: "com.mitchellh.ghostty", appName: "Ghostty", title: "zsh", currentFrame: CGRect(x: 10, y: 40, width: 660, height: 800))
-        let wideMinApp = WindowMetadata(windowId: 802, pid: 920, bundleId: "com.custom.wide", appName: "WideApp", title: "Main", currentFrame: CGRect(x: 680, y: 40, width: 715, height: 800))
-        mgr.reconcileWindows([leftTerm, wideMinApp])
+        // 3. Verify 3-pane layout (Left Ghostty + Top-Right Ghostty + Bottom-Right Preview with 725pt minimum toolbar width)
+        // widens the entire right column AND moves Preview left so Top-Right and Bottom-Right share exact flush minX & maxX!
+        let leftTerm = WindowMetadata(windowId: 801, pid: 910, bundleId: "com.mitchellh.ghostty", appName: "Ghostty", title: "Left", currentFrame: CGRect(x: 10, y: 40, width: 660, height: 800))
+        let topRightTerm = WindowMetadata(windowId: 802, pid: 910, bundleId: "com.mitchellh.ghostty", appName: "Ghostty", title: "TopRight", currentFrame: CGRect(x: 682, y: 40, width: 660, height: 400))
+        let bottomRightPreview = WindowMetadata(windowId: 803, pid: 930, bundleId: "com.apple.Preview", appName: "Preview", title: "void_siege.png", currentFrame: CGRect(x: 682, y: 450, width: 725, height: 400))
+        mgr.reconcileWindows([leftTerm, topRightTerm, bottomRightPreview])
 
-        let assignedRight = try XCTUnwrap(mgr.windows[802]?.targetFrame)
-        XCTAssertLessThan(assignedRight.width, 680) // Initially ~660pt on 1352pt screen
+        let initialPreviewTarget = try XCTUnwrap(mgr.windows[803]?.targetFrame)
+        XCTAssertLessThan(initialPreviewTarget.width, 680) // Initially ~660pt half-screen column on 1352pt screen
 
-        // macOS clamps WideApp to 715pt minimum width -> handleObservedActualFrame shrinks left neighbor & updates targetFrame!
-        let clampedActual = CGRect(x: assignedRight.maxX - 715, y: assignedRight.minY, width: 715, height: assignedRight.height)
-        mgr.handleObservedActualFrame(windowId: 802, actualFrame: clampedActual)
-        XCTAssertEqual(mgr.windows[802]?.targetFrame.width, 715)
+        // Preview refuses to shrink narrower than 725pt at its old X=682 (which stuck off-screen to X=1407!):
+        let clampedPreview = CGRect(x: initialPreviewTarget.minX, y: initialPreviewTarget.minY, width: 725, height: initialPreviewTarget.height)
+        mgr.handleObservedActualFrame(windowId: 803, actualFrame: clampedPreview)
+
         let adjustedLeft = try XCTUnwrap(mgr.windows[801]?.targetFrame)
-        XCTAssertLessThanOrEqual(adjustedLeft.maxX, clampedActual.minX, "Sibling tile must shrink so minimum-width window never overlaps")
+        let adjustedTopRight = try XCTUnwrap(mgr.windows[802]?.targetFrame)
+        let adjustedBottomRight = try XCTUnwrap(mgr.windows[803]?.targetFrame)
+
+        XCTAssertGreaterThanOrEqual(adjustedBottomRight.width, 725, "Right column must widen to accommodate Preview's 725pt min width")
+        XCTAssertEqual(adjustedTopRight.minX, adjustedBottomRight.minX, "Top-Right and Bottom-Right must align flush on left edge")
+        XCTAssertEqual(adjustedTopRight.maxX, adjustedBottomRight.maxX, "Top-Right and Bottom-Right must align flush on right edge")
+        XCTAssertLessThanOrEqual(adjustedBottomRight.maxX, 1342, "Bottom-Right Preview must stay inside 10pt outer screen margin")
+        XCTAssertLessThan(adjustedLeft.maxX, adjustedBottomRight.minX, "Left pane must shrink cleanly without overlap")
     }
 }

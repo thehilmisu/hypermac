@@ -107,10 +107,39 @@ public final class LiveAXWindowService: WindowDriverProtocol {
     /// Dedicated off-main-thread scanner queue so slow/frozen apps never stall UI or keyboard input.
     private let scanQueue = DispatchQueue(label: "com.hypermac.ax-scanner", qos: .userInitiated)
     private var pendingScanWorkItem: DispatchWorkItem?
+    private var lastObservedLayer0Ids: Set<UInt32> = []
     private let lock = NSLock()
     private let ownPid = ProcessInfo.processInfo.processIdentifier
 
     public init() {}
+
+    /// Ultra-cheap (~50µs, zero AX IPC) WindowServer check detecting windows opened or closed in the background
+    /// by CLI tools (e.g. `open image.png` in Preview) without waiting for user clicks.
+    public func hasLayer0WindowSetChanged() -> Bool {
+        guard let infoList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        var currentIds = Set<UInt32>()
+        for entry in infoList {
+            let layer = entry[kCGWindowLayer as String] as? Int ?? -1
+            guard layer == 0,
+                  let pid = entry[kCGWindowOwnerPID as String] as? Int32,
+                  pid != ownPid,
+                  let wid = entry[kCGWindowNumber as String] as? UInt32 else { continue }
+            if let bDict = entry[kCGWindowBounds as String] as? NSDictionary,
+               let rect = CGRect(dictionaryRepresentation: bDict),
+               rect.width >= 120, rect.height >= 90 {
+                currentIds.insert(wid)
+            }
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        if currentIds != lastObservedLayer0Ids {
+            lastObservedLayer0Ids = currentIds
+            return true
+        }
+        return false
+    }
 
     public func isAccessibilityTrusted(prompt: Bool = false) -> Bool {
         if prompt {
