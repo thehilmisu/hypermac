@@ -10,6 +10,8 @@ final class MockWindowDriver: WindowDriverProtocol {
     var windows: [WindowMetadata] = []
     var appliedFrames: [UInt32: CGRect] = [:]
     var liveDraggedFrames: [UInt32: CGRect] = [:]
+    var liveScene: LiveVisibleWindowScene?
+    var minimizedIds: Set<UInt32>?
     var parkedPositions: [UInt32: CGPoint] = [:]
     var closedWindows: [UInt32] = []
     var focusedWindowId: UInt32?
@@ -17,6 +19,11 @@ final class MockWindowDriver: WindowDriverProtocol {
     func isAccessibilityTrusted(prompt: Bool) -> Bool { true }
     func scanManageableWindows() -> [WindowMetadata] { windows }
     func queryLiveWindowFrame(windowId: UInt32, pid: Int32) -> CGRect? { liveDraggedFrames[windowId] }
+    func queryLiveVisibleScene() -> LiveVisibleWindowScene? { liveScene }
+    func isWindowMinimized(windowId: UInt32, pid: Int32) -> Bool? {
+        guard let minimizedIds else { return nil }
+        return minimizedIds.contains(windowId)
+    }
 
     func applyFrame(_ frame: CGRect, to windowId: UInt32, pid: Int32, isFinalSnap: Bool) {
         appliedFrames[windowId] = frame
@@ -1207,5 +1214,159 @@ final class HyperMacTests: XCTestCase {
         ])
         XCTAssertEqual(mgr.windows[2]?.workspaceId, 1)
         XCTAssertEqual(mgr.windows[3]?.workspaceId, 2, "Dialogs stay where their parent window is")
+    }
+
+    // MARK: - 8. Minimize Ghost-Border Prevention, WindowServer Z-Order & Hyprland MRU Focus Invariants
+
+    func testMinimizeNeverLeavesStaleFocusBorderAndRefocusesMRU() {
+        let driver = MockWindowDriver()
+        let mgr = makeManager(driver)
+
+        // 1. Single window on workspace: minimizing immediately clears activeWindowFrame and refuses stale AX focus echoes!
+        let safari = window(100, pid: 50, app: "Safari", title: "Stats")
+        driver.windows = [safari]
+        mgr.reconcileWindows([safari])
+        XCTAssertNotNil(mgr.tickAnimations().activeWindowFrame)
+
+        var emptyFires = 0
+        mgr.onActiveWorkspaceBecameEmpty = { emptyFires += 1 }
+
+        driver.minimizedIds = [100]
+        mgr.handleWindowMiniaturized(windowId: 100, pid: 50)
+        XCTAssertTrue(mgr.windows[100]?.isMinimized ?? false)
+        XCTAssertNil(mgr.focusedWindowId)
+        XCTAssertNil(mgr.tickAnimations().activeWindowFrame, "Yellow focus border must disappear immediately on minimize")
+        XCTAssertEqual(emptyFires, 1)
+
+        // Companion AXFocusedWindowChanged & didActivateApplication echoes from Safari while 100 is still minimized
+        // must NEVER resurrect `isMinimized = false` or put the yellow border back on screen!
+        mgr.handleExternalWindowActivated(windowId: 100, pid: 50, source: .axFocusedWindowChanged)
+        mgr.handleExternalWindowActivated(windowId: 100, pid: 50, source: .appActivation)
+        XCTAssertTrue(mgr.windows[100]?.isMinimized ?? false)
+        XCTAssertNil(mgr.focusedWindowId)
+        XCTAssertNil(mgr.tickAnimations().activeWindowFrame, "Minimized window border must stay hidden despite AX focus echoes")
+
+        // 2. Three tiled windows with MRU focus order 101 -> 103 -> 102: minimizing 102 must return focus to 103 (not 101),
+        // and minimizing 103 must return focus to 101!
+        driver.minimizedIds = []
+        let w1 = window(101, pid: 10), w2 = window(102, pid: 20), w3 = window(103, pid: 30)
+        driver.windows = [w1, w2, w3]
+        mgr.reconcileWindows([w1, w2, w3])
+        mgr.focusSpecificWindow(101)
+        mgr.focusSpecificWindow(103)
+        mgr.focusSpecificWindow(102)
+        XCTAssertEqual(mgr.focusedWindowId, 102)
+
+        driver.minimizedIds = [102]
+        mgr.handleWindowMiniaturized(windowId: 102, pid: 20)
+        XCTAssertEqual(mgr.focusedWindowId, 103, "MRU focus stack must refocus 103 (used right before 102)")
+        XCTAssertEqual(driver.focusedWindowId, 103)
+    }
+
+    func testDeminiaturizeAndUnhideOnCurrentWorkspaceRetilesSiblingsWithoutOverlap() throws {
+        let driver = MockWindowDriver()
+        let mgr = makeManager(driver)
+
+        let left = window(1, pid: 10, app: "Ghostty"), right = window(2, pid: 20, app: "Safari")
+        driver.windows = [left, right]
+        mgr.reconcileWindows([left, right])
+        let initialHalfWidth = try XCTUnwrap(driver.appliedFrames[1]?.width)
+        XCTAssertLessThan(initialHalfWidth, 800)
+
+        // Minimize `right` while staying on Workspace 1 -> `left` expands to full workspace width
+        mgr.handleWindowMiniaturized(windowId: 2, pid: 20)
+        let fullWidth = try XCTUnwrap(driver.appliedFrames[1]?.width)
+        XCTAssertGreaterThan(fullWidth, 1300)
+
+        // Un-minimize `right` on ALREADY-VISIBLE Workspace 1 where `.windowDeminiaturized` arrives BEFORE `reconcileWindows`:
+        // `left` MUST immediately shrink back to half width so `right` does not overlap on top of a full-screen `left`!
+        mgr.handleExternalWindowActivated(windowId: 2, pid: 20, source: .windowDeminiaturized)
+        let retiledLeft = try XCTUnwrap(driver.appliedFrames[1])
+        let retiledRight = try XCTUnwrap(driver.appliedFrames[2])
+        XCTAssertEqual(retiledLeft.width, initialHalfWidth, accuracy: 2.0, "Existing tile must shrink back when sibling un-minimizes on same workspace")
+        XCTAssertFalse(retiledLeft.intersects(retiledRight))
+        XCTAssertEqual(mgr.focusedWindowId, 2)
+    }
+
+    func testLiveWindowServerSceneBorderTruthAndZOrderOcclusion() {
+        let driver = MockWindowDriver()
+        let mgr = makeManager(driver)
+
+        let tiled = window(10, pid: 100, app: "Ghostty", title: "Shell")
+        let floatingSettings = window(20, pid: 200, app: "System Settings", title: "General")
+        driver.windows = [tiled, floatingSettings]
+        mgr.reconcileWindows([tiled, floatingSettings])
+        mgr.focusSpecificWindow(10)
+
+        // Case A: Ghostty (10) is raised IN FRONT OF floating System Settings (20), and Ghostty's character-cell grid
+        // snapped its real WindowServer height 6pt shorter than targetFrame -> border hugs real pixels AND has ZERO fake occluders!
+        let snappedGhosttyRect = CGRect(x: 10, y: 40, width: 1420, height: 844)
+        let settingsRect = CGRect(x: 360, y: 160, width: 715, height: 600)
+        driver.liveScene = LiveVisibleWindowScene(entries: [
+            .init(windowId: 10, pid: 100, layer: 0, bounds: snappedGhosttyRect),
+            .init(windowId: 20, pid: 200, layer: 0, bounds: settingsRect)
+        ])
+        let tickFront = mgr.tickAnimations(now: ProcessInfo.processInfo.systemUptime + 1.0)
+        XCTAssertEqual(tickFront.activeWindowFrame, snappedGhosttyRect, "Stationary border must hug real WindowServer bounds")
+        XCTAssertTrue(tickFront.activeOccluderFrames.isEmpty, "A floating window BEHIND the raised active tile must never punch a hole in its border")
+
+        // Case B: An unmanaged system dialog (e.g. Problem Reporter wid=999) sits IN FRONT OF Ghostty -> clips Ghostty's border!
+        let crashDialogRect = CGRect(x: 400, y: 120, width: 640, height: 480)
+        driver.liveScene = LiveVisibleWindowScene(entries: [
+            .init(windowId: 999, pid: 999, layer: 0, bounds: crashDialogRect),
+            .init(windowId: 10, pid: 100, layer: 0, bounds: snappedGhosttyRect),
+            .init(windowId: 20, pid: 200, layer: 0, bounds: settingsRect)
+        ])
+        let tickOccluded = mgr.tickAnimations(now: ProcessInfo.processInfo.systemUptime + 1.0)
+        XCTAssertEqual(tickOccluded.activeOccluderFrames, [crashDialogRect])
+
+        // Case C: Ghostty disappears from WindowServer on-screen list (frame 0 of minimize / close / orderOut) -> border drops immediately!
+        driver.liveScene = LiveVisibleWindowScene(entries: [
+            .init(windowId: 20, pid: 200, layer: 0, bounds: settingsRect)
+        ])
+        let tickGone = mgr.tickAnimations(now: ProcessInfo.processInfo.systemUptime + 1.0)
+        XCTAssertNil(tickGone.activeWindowFrame, "Off-screen window in WindowServer must never have an active border drawn")
+    }
+
+    func testMouseTextSelectionDesktopFocusScratchpadHideAndPaletteFocusRestore() throws {
+        let driver = MockWindowDriver()
+        let mgr = makeManager(driver)
+
+        let term = window(1, pid: 10, app: "Ghostty")
+        driver.windows = [term]
+        mgr.reconcileWindows([term])
+        let tiledRect = try XCTUnwrap(mgr.windows[1]?.targetFrame)
+        driver.liveDraggedFrames[1] = tiledRect
+
+        // 1. Selecting text with the mouse (window did not move!) must NOT re-apply AX frames to tiled windows
+        driver.appliedFrames = [:]
+        mgr.setNativeMouseDragActive(true)
+        mgr.setNativeMouseDragActive(false)
+        XCTAssertTrue(driver.appliedFrames.isEmpty, "Plain mouse text selection must not trigger workspace relayout")
+
+        // 2. Clicking Desktop (Finder activates with 0 windows) hides active border until focus returns (e.g. Launcher Escape)
+        Thread.sleep(forTimeInterval: 0.22)
+        mgr.handleApplicationActivatedWithNoWindow(pid: 777)
+        XCTAssertTrue(mgr.isUnmanagedAppFrontmost)
+        XCTAssertNil(mgr.tickAnimations().activeWindowFrame, "Desktop focus must hide active window border")
+
+        driver.focusedWindowId = nil
+        mgr.restoreKeyboardFocusToCurrentWindow()
+        XCTAssertFalse(mgr.isUnmanagedAppFrontmost)
+        XCTAssertEqual(driver.focusedWindowId, 1, "Closing Launcher/Menu with Escape must restore real keyboard focus to current window")
+        XCTAssertNotNil(mgr.tickAnimations().activeWindowFrame)
+
+        // 3. Moving the only window to scratchpad & hiding scratchpad over an empty workspace must clear `focusedWindowId`
+        var emptyCalls = 0
+        mgr.onActiveWorkspaceBecameEmpty = { emptyCalls += 1 }
+        mgr.moveFocusedWindow(toWorkspace: WorkspaceManager.scratchpadWorkspaceId, followFocus: false)
+        XCTAssertNil(mgr.focusedWindowId)
+        XCTAssertEqual(emptyCalls, 1)
+
+        mgr.toggleScratchpad() // show
+        XCTAssertEqual(mgr.focusedWindowId, 1)
+        mgr.toggleScratchpad() // hide over empty WS 1
+        XCTAssertNil(mgr.focusedWindowId, "Hiding scratchpad over an empty workspace must clear focusedWindowId")
+        XCTAssertEqual(emptyCalls, 2)
     }
 }

@@ -5,6 +5,34 @@ import HyperMacCore
 import HyperMacMetal
 import HyperMacUI
 
+/// Invisible 1×1 keyable sink window that absorbs macOS keyboard focus whenever the active workspace is empty,
+/// preventing parked windows on other workspaces from receiving accidental typing or Cmd+W keystrokes.
+private final class EmptyWorkspaceKeySinkPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+
+    init() {
+        super.init(
+            contentRect: NSRect(x: 0, y: 0, width: 1, height: 1),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: true
+        )
+        self.isOpaque = false
+        self.backgroundColor = .clear
+        self.alphaValue = 0.0
+        self.hasShadow = false
+        self.ignoresMouseEvents = true
+        self.level = .normal
+        self.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenNone]
+        self.isReleasedWhenClosed = false
+    }
+
+    override func keyDown(with event: NSEvent) {
+        // Swallow stray non-chord keystrokes silently on an empty workspace without system alert beep
+    }
+}
+
 public final class AppCoordinator: NSObject, NSApplicationDelegate {
     private var config: HyperConfig = .withOmarchyDefaults()
     private let axService = LiveAXWindowService()
@@ -16,6 +44,7 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
     private lazy var paletteController = OmarchyPaletteController(themeManager: themeManager)
     private lazy var toastController = ToastHUDController(themeManager: themeManager)
     private lazy var onboardingController = AccessibilityOnboardingController(themeManager: themeManager)
+    private lazy var emptyWorkspaceKeySink = EmptyWorkspaceKeySinkPanel()
     private let chromeAutohide = SystemChromeAutohideManager()
     private var configWatcher: ConfigWatcher?
     private var ipcServer: UnixSocketServer?
@@ -89,10 +118,12 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
             self.topBarController.updateWorkspaceState(from: self.workspaceManager)
             self.metalCoordinator.requestRender()
         }
-        workspaceManager.onActiveWorkspaceBecameEmpty = {
-            // Take key focus onto HyperMac itself when the current workspace becomes empty so parked windows
-            // of the closed app on other workspaces cannot receive accidental Cmd+W keystrokes!
+        workspaceManager.onActiveWorkspaceBecameEmpty = { [weak self] in
+            // Take genuine key focus onto HyperMac's invisible 1x1 sink window when the current workspace becomes empty
+            // so parked windows on other workspaces cannot receive accidental Cmd+W keystrokes or resurrect minimized borders!
+            guard let self else { return }
             NSApp.activate(ignoringOtherApps: true)
+            self.emptyWorkspaceKeySink.makeKeyAndOrderFront(nil)
         }
         workspaceManager.onRequestImmediateRescan = { [weak self] in
             guard let self else { return }
@@ -115,23 +146,36 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
             self?.presentOmarchyMenu()
         }
 
-        // Wire Launcher focus jump & smart new-window spawning on the current workspace
+        // Wire Launcher focus jump, Escape/dismiss focus restore, & smart new-window spawning on the current workspace
         paletteController.onFocusWindow = { [weak self] wid in
             self?.workspaceManager.focusSpecificWindow(wid)
         }
         paletteController.onLaunchOrSpawnApp = { [weak self] appURL in
             self?.launchOrSpawnNewWindow(at: appURL)
         }
+        paletteController.onDismissWithoutFocusChange = { [weak self] in
+            self?.workspaceManager.restoreKeyboardFocusToCurrentWindow()
+        }
 
         // Wire off-main-thread AX window scans so slow/beachballing apps never block typing or UI
         axService.onWindowsChanged = { [weak self] in
             guard let self else { return }
+            self.metalCoordinator.requestRender()
             self.axService.requestAsyncScan(debounceMs: 25) { [weak self] snapshot in
                 self?.workspaceManager.reconcileWindows(snapshot)
             }
         }
         axService.onExternalWindowFocused = { [weak self] wid, pid, source in
             self?.handleExternalFocus(windowId: wid, pid: pid, source: source)
+        }
+        axService.onWindowMiniaturized = { [weak self] wid, pid in
+            self?.workspaceManager.handleWindowMiniaturized(windowId: wid, pid: pid)
+        }
+        axService.onWindowDestroyed = { [weak self] wid, pid in
+            self?.workspaceManager.handleWindowDestroyed(windowId: wid, pid: pid)
+        }
+        axService.onApplicationActivatedWithNoWindow = { [weak self] pid in
+            self?.workspaceManager.handleApplicationActivatedWithNoWindow(pid: pid)
         }
         axService.onActualFrameCommitted = { [weak self] wid, requestedRect, actualRect in
             self?.workspaceManager.handleObservedActualFrame(windowId: wid, requestedFrame: requestedRect, actualFrame: actualRect)
@@ -156,7 +200,7 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
         // Wire demand-driven Metal border overlay in lockstep with WorkspaceManager's bezier & native-drag tick
         metalCoordinator.frameProvider = { [weak self] now in
             guard let self else {
-                return (nil, false, [], [], OmarchyTheme.tokyoNight.background, .withOmarchyDefaults(), false)
+                return (nil, false, [], [], [], OmarchyTheme.tokyoNight.background, .withOmarchyDefaults(), false)
             }
             let frames = self.workspaceManager.tickAnimations(now: now)
             return (
@@ -164,6 +208,7 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
                 activeIsFloating: frames.activeIsFloating,
                 inactiveFrames: frames.inactiveTiledFrames,
                 floatingOccluders: frames.floatingOccluderFrames,
+                activeOccluders: frames.activeOccluderFrames,
                 themeBackground: self.themeManager.currentTheme.background,
                 config: self.config,
                 isAnimating: self.workspaceManager.animator.hasActiveAnimations || self.workspaceManager.isTrackingNativeMouseDrag
@@ -234,6 +279,9 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
         fastTimer.setEventHandler { [weak self] in
             guard let self else { return }
             if self.axService.hasLayer0WindowSetChanged() {
+                DispatchQueue.main.async { [weak self] in
+                    self?.metalCoordinator.requestRender()
+                }
                 self.axService.requestAsyncScan(debounceMs: 15) { [weak self] snapshot in
                     self?.workspaceManager.reconcileWindows(snapshot)
                 }
@@ -646,7 +694,7 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
         ]
 
         let root = [
-            OmarchyMenuItem(icon: "📁", title: "Open Finder (Files)", detail: "Opt+N", action: { TerminalResolver.openFinderWindow() }),
+            OmarchyMenuItem(icon: "📁", title: "Open Finder (Files)", detail: "Opt+N", action: { [weak self] in self?.executeAction(.finder) }),
             OmarchyMenuItem(icon: "🎨", title: "Theme", detail: themeManager.currentTheme.displayName, children: themeChildren),
             OmarchyMenuItem(icon: "✨", title: "Style & Decorations", children: styleChildren),
             OmarchyMenuItem(icon: "⊞", title: "Tiling Layout", detail: config.general.layout.rawValue, children: layoutChildren),
@@ -784,6 +832,7 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
         metalCoordinator.stop()
         topBarController.hideAll()
         paletteController.dismissAll()
+        emptyWorkspaceKeySink.orderOut(nil)
 
         workspaceManager.restoreAllParkedWindowsOnExit(liveService: axService)
         chromeAutohide.restoreOriginalSettings()

@@ -329,7 +329,7 @@ public struct GeneralConfig: Codable, Equatable, Sendable {
 }
 
 public struct DecorationConfig: Codable, Equatable, Sendable {
-    public var rounding: Double = 12.5
+    public var rounding: Double
     public var roundingPower: Double = 4.0 // Continuous squircle exponent (2.0 = circle, 4.0 = Apple squircle)
     public var squareCorners: Bool = false
     public var nativeWindowRounding: Double
@@ -340,7 +340,9 @@ public struct DecorationConfig: Codable, Equatable, Sendable {
     public init() {
         let major = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
         // macOS 26/27 uses ~16.5pt concentric window chrome radius; macOS 15 uses ~11.5pt
-        self.nativeWindowRounding = major >= 26 ? 16.5 : 11.5
+        let nativeRadius = major >= 26 ? 16.5 : 11.5
+        self.nativeWindowRounding = nativeRadius
+        self.rounding = nativeRadius
     }
 }
 
@@ -512,7 +514,7 @@ public struct HyperConfig: Codable, Equatable, Sendable {
 
     decoration {
         square_corners = false
-        rounding = 12.5
+        rounding = \(DecorationConfig().rounding)
         rounding_power = 4.0
         native_window_rounding = \(DecorationConfig().nativeWindowRounding)
         border_rotation_speed = 0.0

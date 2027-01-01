@@ -538,6 +538,9 @@ public final class OmarchyPaletteController {
 
     public var onFocusWindow: ((UInt32) -> Void)?
     public var onLaunchOrSpawnApp: ((URL) -> Void)?
+    /// Fired when a palette closes via Escape, toggle-off, or an internal setting action without focusing another app.
+    public var onDismissWithoutFocusChange: (() -> Void)?
+    private var didTransferFocusOnClose = false
 
     public init(themeManager: UnifiedThemeManager) {
         self.themeManager = themeManager
@@ -590,9 +593,10 @@ public final class OmarchyPaletteController {
 
     public func toggleLauncher(openClients: [ClientInfoDTO]) {
         if let panel = launcherPanel, panel.isVisible {
-            panel.orderOut(nil)
+            dismissAndRestoreFocus(panel)
             return
         }
+        didTransferFocusOnClose = false
         menuPanel?.orderOut(nil)
         refreshInstalledAppsAsync()
         launcherVM.reloadEntries(openClients: openClients, cachedApps: cachedAppURLs)
@@ -611,9 +615,10 @@ public final class OmarchyPaletteController {
 
     public func toggleOmarchyMenu(rootItems: [OmarchyMenuItem]) {
         if let panel = menuPanel, panel.isVisible {
-            panel.orderOut(nil)
+            dismissAndRestoreFocus(panel)
             return
         }
+        didTransferFocusOnClose = false
         launcherPanel?.orderOut(nil)
         menuVM.reset(rootItems: rootItems)
 
@@ -622,14 +627,17 @@ public final class OmarchyPaletteController {
             vm: menuVM,
             themeManager: themeManager,
             onSelectRow: { [weak self, weak panel] idx in
-                self?.menuVM.selectedIndex = idx
-                if self?.menuVM.activateSelected() == true {
+                guard let self else { return }
+                self.menuVM.selectedIndex = idx
+                if self.menuVM.activateSelected() {
                     panel?.orderOut(nil)
+                    self.restoreFocusIfStillActiveApp()
                 }
             },
             onBack: { [weak self, weak panel] in
-                if self?.menuVM.popOrClose() == false {
-                    panel?.orderOut(nil)
+                guard let self else { return }
+                if !self.menuVM.popOrClose(), let panel {
+                    self.dismissAndRestoreFocus(panel)
                 }
             }
         ))
@@ -639,8 +647,25 @@ public final class OmarchyPaletteController {
     }
 
     public func dismissAll() {
+        didTransferFocusOnClose = true
         launcherPanel?.orderOut(nil)
         menuPanel?.orderOut(nil)
+    }
+
+    private func dismissAndRestoreFocus(_ panel: NSPanel) {
+        didTransferFocusOnClose = false
+        panel.orderOut(nil)
+        onDismissWithoutFocusChange?()
+    }
+
+    private func restoreFocusIfStillActiveApp() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.didTransferFocusOnClose else { return }
+            let anyPaletteOpen = (self.launcherPanel?.isVisible == true) || (self.menuPanel?.isVisible == true)
+            if !anyPaletteOpen && NSApp.isActive {
+                self.onDismissWithoutFocusChange?()
+            }
+        }
     }
 
     private func ensureLauncherPanel() -> KeyableFloatingPanel {
@@ -658,7 +683,11 @@ public final class OmarchyPaletteController {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         panel.isReleasedWhenClosed = false
 
-        panel.onEscape = { [weak panel] in panel?.orderOut(nil) }
+        panel.onEscape = { [weak self, weak panel] in
+            if let self, let panel {
+                self.dismissAndRestoreFocus(panel)
+            }
+        }
         panel.onArrowUp = { [weak self] in self?.launcherVM.moveSelection(-1) }
         panel.onArrowDown = { [weak self] in self?.launcherVM.moveSelection(1) }
         panel.onEnterKey = { [weak self] in
@@ -675,14 +704,16 @@ public final class OmarchyPaletteController {
             onCommit: { [weak self] entry in self?.commitLauncherEntry(entry) }
         ))
         panel.contentView = host
-        NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: panel, queue: .main) { [weak panel] _ in
+        NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: panel, queue: .main) { [weak self, weak panel] _ in
             panel?.orderOut(nil)
+            self?.restoreFocusIfStillActiveApp()
         }
         self.launcherPanel = panel
         return panel
     }
 
     private func commitLauncherEntry(_ entry: LauncherEntry) {
+        didTransferFocusOnClose = true
         launcherPanel?.orderOut(nil)
         switch entry.kind {
         case .openWindow(let wid, _):
@@ -718,15 +749,18 @@ public final class OmarchyPaletteController {
         panel.isReleasedWhenClosed = false
 
         panel.onEscape = { [weak self, weak panel] in
-            if self?.menuVM.popOrClose() == false {
-                panel?.orderOut(nil)
+            guard let self else { return }
+            if !self.menuVM.popOrClose(), let panel {
+                self.dismissAndRestoreFocus(panel)
             }
         }
         panel.onArrowUp = { [weak self] in self?.menuVM.moveSelection(-1) }
         panel.onArrowDown = { [weak self] in self?.menuVM.moveSelection(1) }
         panel.onEnterKey = { [weak self, weak panel] in
-            if self?.menuVM.activateSelected() == true {
+            guard let self else { return }
+            if self.menuVM.activateSelected() {
                 panel?.orderOut(nil)
+                self.restoreFocusIfStillActiveApp()
             }
         }
 
@@ -734,20 +768,24 @@ public final class OmarchyPaletteController {
             vm: menuVM,
             themeManager: themeManager,
             onSelectRow: { [weak self, weak panel] idx in
-                self?.menuVM.selectedIndex = idx
-                if self?.menuVM.activateSelected() == true {
+                guard let self else { return }
+                self.menuVM.selectedIndex = idx
+                if self.menuVM.activateSelected() {
                     panel?.orderOut(nil)
+                    self.restoreFocusIfStillActiveApp()
                 }
             },
             onBack: { [weak self, weak panel] in
-                if self?.menuVM.popOrClose() == false {
-                    panel?.orderOut(nil)
+                guard let self else { return }
+                if !self.menuVM.popOrClose(), let panel {
+                    self.dismissAndRestoreFocus(panel)
                 }
             }
         ))
         panel.contentView = host
-        NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: panel, queue: .main) { [weak panel] _ in
+        NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: panel, queue: .main) { [weak self, weak panel] _ in
             panel?.orderOut(nil)
+            self?.restoreFocusIfStillActiveApp()
         }
         self.menuPanel = panel
         return panel

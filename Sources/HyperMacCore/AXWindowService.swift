@@ -112,11 +112,46 @@ enum SpaceInspector {
     }
 }
 
+/// Front-to-back WindowServer compositing snapshot of visible on-screen windows (excluding Desktop & HyperMac).
+public struct LiveVisibleWindowScene: Equatable, Sendable {
+    public struct Entry: Equatable, Sendable {
+        public var windowId: UInt32
+        public var pid: Int32
+        public var layer: Int
+        public var bounds: CGRect
+
+        public init(windowId: UInt32, pid: Int32, layer: Int = 0, bounds: CGRect) {
+            self.windowId = windowId
+            self.pid = pid
+            self.layer = layer
+            self.bounds = bounds
+        }
+    }
+
+    public var orderedEntries: [Entry]
+    public var boundsByWindowId: [UInt32: CGRect]
+    public var indexByWindowId: [UInt32: Int]
+
+    public init(entries: [Entry]) {
+        self.orderedEntries = entries
+        var boundsMap: [UInt32: CGRect] = [:]
+        var idxMap: [UInt32: Int] = [:]
+        for (i, e) in entries.enumerated() where idxMap[e.windowId] == nil {
+            idxMap[e.windowId] = i
+            boundsMap[e.windowId] = e.bounds
+        }
+        self.boundsByWindowId = boundsMap
+        self.indexByWindowId = idxMap
+    }
+}
+
 public protocol WindowDriverProtocol: AnyObject {
     func isAccessibilityTrusted(prompt: Bool) -> Bool
     func scanManageableWindows() -> [WindowMetadata]
     func scanWindowSnapshot() -> WindowScanResult
     func queryLiveWindowFrame(windowId: UInt32, pid: Int32) -> CGRect?
+    func queryLiveVisibleScene() -> LiveVisibleWindowScene?
+    func isWindowMinimized(windowId: UInt32, pid: Int32) -> Bool?
     func applyFrame(_ frame: CGRect, to windowId: UInt32, pid: Int32, isFinalSnap: Bool)
     func applyPositionOnly(_ origin: CGPoint, to windowId: UInt32, pid: Int32)
     func focusWindow(_ windowId: UInt32, pid: Int32, warpCursorTo center: CGPoint?)
@@ -131,6 +166,14 @@ public extension WindowDriverProtocol {
     func queryLiveWindowFrame(windowId: UInt32, pid: Int32) -> CGRect? {
         nil
     }
+
+    func queryLiveVisibleScene() -> LiveVisibleWindowScene? {
+        nil
+    }
+
+    func isWindowMinimized(windowId: UInt32, pid: Int32) -> Bool? {
+        nil
+    }
 }
 
 public enum ExternalFocusSource: Equatable, Sendable {
@@ -142,11 +185,15 @@ public enum ExternalFocusSource: Equatable, Sendable {
 public final class LiveAXWindowService: WindowDriverProtocol {
     public var onWindowsChanged: (() -> Void)?
     public var onExternalWindowFocused: ((UInt32, Int32, ExternalFocusSource) -> Void)?
+    public var onWindowMiniaturized: ((UInt32, Int32) -> Void)?
+    public var onWindowDestroyed: ((UInt32, Int32) -> Void)?
+    public var onApplicationActivatedWithNoWindow: ((Int32) -> Void)?
     /// Fired after a final frame snap when macOS clamped the window to a minimum/maximum size different from the
     /// requested frame: `(windowId, requestedFrame, actualFrame)`.
     public var onActualFrameCommitted: ((UInt32, CGRect, CGRect) -> Void)?
 
     private var elementByWindowId: [UInt32: AXUIElement] = [:]
+    private var parkedWindowIds: Set<UInt32> = []
     private var observersByPid: [Int32: AXObserver] = [:]
     private var perPidQueues: [Int32: DispatchQueue] = [:]
     /// Latest requested frame per window. The generation increases on every move/park request so that older queued
@@ -237,9 +284,15 @@ public final class LiveAXWindowService: WindowDriverProtocol {
                   app.processIdentifier != self.ownPid else { return }
             let pid = app.processIdentifier
             self.scanQueue.async { [weak self] in
-                guard let self, let focusedWinId = self.focusedWindowId(for: pid) else { return }
-                DispatchQueue.main.async {
-                    self.onExternalWindowFocused?(focusedWinId, pid, .appActivation)
+                guard let self else { return }
+                if let focusedWinId = self.focusedWindowId(for: pid) {
+                    DispatchQueue.main.async {
+                        self.onExternalWindowFocused?(focusedWinId, pid, .appActivation)
+                    }
+                } else {
+                    DispatchQueue.main.async {
+                        self.onApplicationActivatedWithNoWindow?(pid)
+                    }
                 }
             }
         }
@@ -315,6 +368,9 @@ public final class LiveAXWindowService: WindowDriverProtocol {
             return nil
         }
         let winElem = focused as! AXUIElement
+        if Self.isElementMinimized(winElem) == true {
+            return nil
+        }
         var wid: CGWindowID = 0
         if _AXUIElementGetWindow(winElem, &wid) == .success, wid != 0 {
             lock.lock()
@@ -323,6 +379,42 @@ public final class LiveAXWindowService: WindowDriverProtocol {
             return wid
         }
         return nil
+    }
+
+    public func isWindowMinimized(windowId: UInt32, pid: Int32) -> Bool? {
+        lock.lock()
+        let cached = elementByWindowId[windowId]
+        lock.unlock()
+        if let cached, let minimized = Self.isElementMinimized(cached) {
+            return minimized
+        }
+        let appElem = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElem, 0.10)
+        var windowsRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appElem, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+              let axWindows = windowsRef as? [AXUIElement] else {
+            return nil
+        }
+        for elem in axWindows {
+            var wid: CGWindowID = 0
+            if _AXUIElementGetWindow(elem, &wid) == .success, wid == windowId {
+                lock.lock()
+                elementByWindowId[windowId] = elem
+                lock.unlock()
+                return Self.isElementMinimized(elem)
+            }
+        }
+        return nil
+    }
+
+    private static func isElementMinimized(_ elem: AXUIElement) -> Bool? {
+        AXUIElementSetMessagingTimeout(elem, 0.08)
+        var minRef: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(elem, kAXMinimizedAttribute as CFString, &minRef)
+        guard err == .success, let num = minRef as? NSNumber else {
+            return err == .noValue ? false : nil
+        }
+        return num.boolValue
     }
 
     public func scanManageableWindows() -> [WindowMetadata] {
@@ -394,6 +486,7 @@ public final class LiveAXWindowService: WindowDriverProtocol {
         var unresponsivePids = Set<Int32>()
         var unresponsiveWindowIds = Set<UInt32>()
         var minimizedWindowIds = Set<UInt32>()
+        var offScreenTrackedIds = Set<UInt32>()
         for (app, scan) in zip(runningApps, appScans) {
             discovered += scan.windows
             seenWindowIds.formUnion(scan.seenWindowIds)
@@ -401,6 +494,7 @@ public final class LiveAXWindowService: WindowDriverProtocol {
             if scan.isUnresponsive { unresponsivePids.insert(app.pid) }
             unresponsiveWindowIds.formUnion(scan.unresponsiveWindowIds)
             minimizedWindowIds.formUnion(scan.minimizedWindowIds)
+            offScreenTrackedIds.formUnion(scan.offScreenTrackedIds)
         }
         let hiddenPids = Set(runningApps.filter(\.isHidden).map(\.pid))
         lock.lock()
@@ -419,6 +513,7 @@ public final class LiveAXWindowService: WindowDriverProtocol {
         for wid in previouslyTracked where !existingIds.contains(wid) && !seenWindowIds.contains(wid) {
             elementByWindowId.removeValue(forKey: wid)
             desiredFrames.removeValue(forKey: wid)
+            parkedWindowIds.remove(wid)
         }
         for (k, v) in freshElements {
             elementByWindowId[k] = v
@@ -429,7 +524,8 @@ public final class LiveAXWindowService: WindowDriverProtocol {
         let missing = previouslyTracked.intersection(existingIds).subtracting(seenWindowIds)
         // Still drawn on screen: a transient AX omission or a closing animation. Keep it until the WindowServer agrees.
         unresponsiveWindowIds.formUnion(missing.intersection(onScreenLayer0Ids))
-        let otherSpaceIds = SpaceInspector.windowsOnOtherSpaces(missing.subtracting(onScreenLayer0Ids))
+        let otherSpaceCandidates = missing.subtracting(onScreenLayer0Ids).union(offScreenTrackedIds)
+        let otherSpaceIds = SpaceInspector.windowsOnOtherSpaces(otherSpaceCandidates)
 
         scheduleFollowUpScan(
             unresolvedIds: onScreenCandidateIds.subtracting(freshElements.keys),
@@ -465,6 +561,7 @@ public final class LiveAXWindowService: WindowDriverProtocol {
         var seenWindowIds = Set<UInt32>()
         var minimizedWindowIds = Set<UInt32>()
         var unresponsiveWindowIds = Set<UInt32>()
+        var offScreenTrackedIds = Set<UInt32>()
         /// Set on the first timeout, which also ends the scan of this app: its known windows are all kept as they are.
         var isUnresponsive = false
     }
@@ -536,8 +633,16 @@ public final class LiveAXWindowService: WindowDriverProtocol {
 
             lock.lock()
             let wasTracked = elementByWindowId[wid] != nil
+            let isParked = parkedWindowIds.contains(wid)
             lock.unlock()
-            if !onScreenLayer0Ids.contains(wid) && !wasTracked {
+            if !onScreenLayer0Ids.contains(wid) && !isParked {
+                // Window is not drawn on screen (e.g. closed-to-tray via `orderOut`, custom minimize, or on another Space).
+                // Keep its AXUIElement reference so SpaceInspector can preserve it if it lives on another Space;
+                // otherwise treat it as unmapped so its border and tile vanish immediately.
+                if wasTracked {
+                    out.elements[wid] = winElem
+                    out.offScreenTrackedIds.insert(wid)
+                }
                 continue
             }
 
@@ -563,6 +668,7 @@ public final class LiveAXWindowService: WindowDriverProtocol {
     public func queryLiveWindowFrame(windowId: UInt32, pid: Int32) -> CGRect? {
         if let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(windowId)) as? [[String: Any]],
            let entry = list.first,
+           (entry[kCGWindowIsOnscreen as String] as? Bool ?? true),
            let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
            let rect = CGRect(dictionaryRepresentation: boundsDict),
            rect.width >= 48, rect.height >= 48 {
@@ -571,8 +677,42 @@ public final class LiveAXWindowService: WindowDriverProtocol {
         return nil
     }
 
+    /// Ultra-fast (~40µs, zero AX IPC) front-to-back WindowServer compositing snapshot of all visible windows on screen.
+    /// Ensures borders never draw on off-screen/minimizing windows, always hug real window edges, and clip cleanly
+    /// underneath any foreground window (including unmanaged system dialogs, sheets, Quick Look, Spotlight, or raised apps).
+    public func queryLiveVisibleScene() -> LiveVisibleWindowScene? {
+        guard let infoList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        lock.lock()
+        let parkedSnap = parkedWindowIds
+        lock.unlock()
+
+        var entries: [LiveVisibleWindowScene.Entry] = []
+        entries.reserveCapacity(infoList.count)
+        for entry in infoList {
+            guard let pid = entry[kCGWindowOwnerPID as String] as? Int32,
+                  pid != ownPid,
+                  let wid = entry[kCGWindowNumber as String] as? UInt32,
+                  !parkedSnap.contains(wid) else { continue }
+            let layer = entry[kCGWindowLayer as String] as? Int ?? -1
+            // Layer 0..23 covers normal app windows (0), floating panels/sheets/dialogs (3..20), Quick Look & overlays,
+            // while excluding menu bar / status bar icons (layer >= 24) and desktop elements (< 0).
+            guard layer >= 0, layer < 24 else { continue }
+            let alpha = entry[kCGWindowAlpha as String] as? Double ?? 1.0
+            guard alpha > 0.01,
+                  let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: boundsDict),
+                  rect.width >= 60, rect.height >= 40,
+                  abs(rect.origin.x) < 100_000, abs(rect.origin.y) < 100_000 else { continue }
+            entries.append(LiveVisibleWindowScene.Entry(windowId: wid, pid: pid, layer: layer, bounds: rect))
+        }
+        return LiveVisibleWindowScene(entries: entries)
+    }
+
     public func applyFrame(_ frame: CGRect, to windowId: UInt32, pid: Int32, isFinalSnap: Bool) {
         lock.lock()
+        parkedWindowIds.remove(windowId)
         guard let elem = elementByWindowId[windowId],
               isFinalSnap || !laggyPids.contains(pid) else {
             lock.unlock()
@@ -657,6 +797,7 @@ public final class LiveAXWindowService: WindowDriverProtocol {
             lock.unlock()
             return
         }
+        parkedWindowIds.insert(windowId)
         // Supersede any queued frame write so it cannot pull a parked window back on screen
         desiredFrames.removeValue(forKey: windowId)
         let queue = queueForPidLocked(pid)
@@ -672,6 +813,7 @@ public final class LiveAXWindowService: WindowDriverProtocol {
 
     public func restoreFrameSynchronously(_ frame: CGRect, windowId: UInt32, pid: Int32) {
         lock.lock()
+        parkedWindowIds.remove(windowId)
         let cached = elementByWindowId[windowId]
         lock.unlock()
 
@@ -871,9 +1013,26 @@ public final class LiveAXWindowService: WindowDriverProtocol {
                 var pidVal: pid_t = 0
                 AXUIElementGetPid(element, &pidVal)
                 if _AXUIElementGetWindow(element, &wid) == .success, wid != 0 {
-                    DispatchQueue.main.async {
-                        service.onExternalWindowFocused?(wid, pidVal, .axFocusedWindowChanged)
+                    if LiveAXWindowService.isElementMinimized(element) == true {
+                        DispatchQueue.main.async {
+                            service.onWindowMiniaturized?(wid, pidVal)
+                        }
+                    } else {
+                        DispatchQueue.main.async {
+                            service.onExternalWindowFocused?(wid, pidVal, .axFocusedWindowChanged)
+                        }
                     }
+                }
+            } else if notifName == (kAXWindowMiniaturizedNotification as String) {
+                var wid: CGWindowID = 0
+                var pidVal: pid_t = 0
+                AXUIElementGetPid(element, &pidVal)
+                let minWid = (_AXUIElementGetWindow(element, &wid) == .success) ? wid : 0
+                DispatchQueue.main.async {
+                    if minWid != 0 {
+                        service.onWindowMiniaturized?(minWid, pidVal)
+                    }
+                    service.onWindowsChanged?()
                 }
             } else if notifName == (kAXWindowDeminiaturizedNotification as String) {
                 var wid: CGWindowID = 0
@@ -886,6 +1045,17 @@ public final class LiveAXWindowService: WindowDriverProtocol {
                     } else {
                         service.onWindowsChanged?()
                     }
+                }
+            } else if notifName == (kAXUIElementDestroyedNotification as String) {
+                var wid: CGWindowID = 0
+                var pidVal: pid_t = 0
+                AXUIElementGetPid(element, &pidVal)
+                let deadWid = (_AXUIElementGetWindow(element, &wid) == .success) ? wid : 0
+                DispatchQueue.main.async {
+                    if deadWid != 0 {
+                        service.onWindowDestroyed?(deadWid, pidVal)
+                    }
+                    service.onWindowsChanged?()
                 }
             } else {
                 DispatchQueue.main.async {
@@ -942,18 +1112,30 @@ public final class LiveAXWindowService: WindowDriverProtocol {
         }
     }
 
-    /// Destruction is only reported reliably for notifications registered on the window element itself.
+    /// Destruction and per-window miniaturize/deminiaturize events are only reported reliably across all toolkits
+    /// when registered directly on the window element itself.
     private func observeWindowDestruction(_ windows: [(UInt32, Int32)], existingIds: Set<UInt32>) {
         destructionObservedIds.formIntersection(existingIds)
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        let perWindowNotifications: [String] = [
+            kAXUIElementDestroyedNotification,
+            kAXWindowMiniaturizedNotification,
+            kAXWindowDeminiaturizedNotification
+        ]
         for (wid, pid) in windows where !destructionObservedIds.contains(wid) {
             lock.lock()
             let observer = observersByPid[pid]
             let elem = elementByWindowId[wid]
             lock.unlock()
             guard let observer, let elem else { continue }
-            let err = AXObserverAddNotification(observer, elem, kAXUIElementDestroyedNotification as CFString, selfPtr)
-            if err == .success || err == .notificationAlreadyRegistered {
+            var observedAny = false
+            for notif in perWindowNotifications {
+                let err = AXObserverAddNotification(observer, elem, notif as CFString, selfPtr)
+                if err == .success || err == .notificationAlreadyRegistered {
+                    observedAny = true
+                }
+            }
+            if observedAny {
                 destructionObservedIds.insert(wid)
             }
         }

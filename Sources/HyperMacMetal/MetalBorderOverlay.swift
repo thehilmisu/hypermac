@@ -23,10 +23,10 @@ public struct BorderInstanceGPU {
 }
 
 public struct OverlayUniformsGPU {
-    public var viewportSize: SIMD2<Float>   // offset 0 (8B)
-    public var occluderCount: UInt32        // offset 8 (4B)
-    public var pad0: UInt32 = 0             // offset 12 (4B)
-    // Up to 8 foreground floating window rects (center.x, center.y, halfW, halfH) that occlude background tiled borders
+    public var viewportSize: SIMD2<Float>        // offset 0  (8B)
+    public var occluderCount: UInt32             // offset 8  (4B)
+    public var activeOccluderCount: UInt32 = 0   // offset 12 (4B)
+    // Up to 8 foreground window rects (center.x, center.y, halfW, halfH) that occlude inactive tiled borders
     public var occluder0: SIMD4<Float> = .zero
     public var occluder1: SIMD4<Float> = .zero
     public var occluder2: SIMD4<Float> = .zero
@@ -35,6 +35,15 @@ public struct OverlayUniformsGPU {
     public var occluder5: SIMD4<Float> = .zero
     public var occluder6: SIMD4<Float> = .zero
     public var occluder7: SIMD4<Float> = .zero
+    // Up to 8 foreground window rects actually above the active window in WindowServer Z-order
+    public var activeOccluder0: SIMD4<Float> = .zero
+    public var activeOccluder1: SIMD4<Float> = .zero
+    public var activeOccluder2: SIMD4<Float> = .zero
+    public var activeOccluder3: SIMD4<Float> = .zero
+    public var activeOccluder4: SIMD4<Float> = .zero
+    public var activeOccluder5: SIMD4<Float> = .zero
+    public var activeOccluder6: SIMD4<Float> = .zero
+    public var activeOccluder7: SIMD4<Float> = .zero
 }
 
 public enum HyperMacShaders {
@@ -61,8 +70,9 @@ public enum HyperMacShaders {
     struct OverlayUniforms {
         float2 viewportSize;
         uint occluderCount;
-        uint pad0;
+        uint activeOccluderCount;
         float4 occluders[8];
+        float4 activeOccluders[8];
     };
 
     struct VertexOut {
@@ -133,10 +143,18 @@ public enum HyperMacShaders {
     ) {
         BorderInstance inst = instances[in.instanceId];
 
-        // Clip background tiled decorations underneath any foreground floating windows
+        // Clip decorations underneath any window actually above them in WindowServer Z-order
         if (inst.zLayer == 0 && uniforms.occluderCount > 0) {
             for (uint i = 0; i < uniforms.occluderCount && i < 8; ++i) {
                 float4 occ = uniforms.occluders[i];
+                float2 d = abs(in.screenPoint - occ.xy) - occ.zw;
+                if (max(d.x, d.y) <= 0.0) {
+                    discard_fragment();
+                }
+            }
+        } else if (inst.zLayer == 1 && uniforms.activeOccluderCount > 0) {
+            for (uint i = 0; i < uniforms.activeOccluderCount && i < 8; ++i) {
+                float4 occ = uniforms.activeOccluders[i];
                 float2 d = abs(in.screenPoint - occ.xy) - occ.zw;
                 if (max(d.x, d.y) <= 0.0) {
                     discard_fragment();
@@ -239,13 +257,14 @@ public final class MetalBorderRenderer {
         }
     }
 
+    @discardableResult
     public func render(
         instances: [BorderInstanceGPU],
         uniforms: OverlayUniformsGPU,
         in metalLayer: CAMetalLayer
-    ) {
+    ) -> Bool {
         guard let drawable = metalLayer.nextDrawable(),
-              let cmdBuf = commandQueue.makeCommandBuffer() else { return }
+              let cmdBuf = commandQueue.makeCommandBuffer() else { return false }
 
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = drawable.texture
@@ -272,6 +291,7 @@ public final class MetalBorderRenderer {
 
         cmdBuf.present(drawable)
         cmdBuf.commit()
+        return true
     }
 }
 
@@ -295,7 +315,8 @@ final class DisplayMetalOverlayWindow: NSWindow {
         self.hasShadow = false
         self.ignoresMouseEvents = true
         self.level = .floating
-        self.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+        // Exclude from native macOS Fullscreen Spaces so tiled borders never float over fullscreen videos/apps
+        self.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenNone]
         self.isReleasedWhenClosed = false
 
         let hostView = NSView(frame: NSRect(origin: .zero, size: screen.frame.size))
@@ -342,6 +363,7 @@ public final class MetalOverlayCoordinator: NSObject {
         activeIsFloating: Bool,
         inactiveFrames: [CGRect],
         floatingOccluders: [CGRect],
+        activeOccluders: [CGRect],
         themeBackground: RGBAColor,
         config: HyperConfig,
         isAnimating: Bool
@@ -461,13 +483,13 @@ public final class MetalOverlayCoordinator: NSObject {
             link.isPaused = true
             return
         }
-        needsRedraw = false
+        var didDropDrawable = false
 
         for (_, overlay) in overlays {
             var instances: [BorderInstanceGPU] = []
             let dispOrigin = overlay.quartzFrame.origin
 
-            // Build local occluder list from floating windows on this display
+            // Build local occluder list for inactive tiled windows on this display
             var localOccluders: [SIMD4<Float>] = []
             for occ in state.floatingOccluders where occ.intersects(overlay.quartzFrame) {
                 let loc = occ.offsetBy(dx: -dispOrigin.x, dy: -dispOrigin.y)
@@ -479,6 +501,20 @@ public final class MetalOverlayCoordinator: NSObject {
                     Float(loc.height * 0.5 + CGFloat(pad))
                 ))
                 if localOccluders.count == 8 { break }
+            }
+
+            // Build local occluder list for windows genuinely in front of the active window on this display
+            var localActiveOccluders: [SIMD4<Float>] = []
+            for occ in state.activeOccluders where occ.intersects(overlay.quartzFrame) {
+                let loc = occ.offsetBy(dx: -dispOrigin.x, dy: -dispOrigin.y)
+                let pad = borderW + 1.0
+                localActiveOccluders.append(SIMD4<Float>(
+                    Float(loc.midX),
+                    Float(loc.midY),
+                    Float(loc.width * 0.5 + CGFloat(pad)),
+                    Float(loc.height * 0.5 + CGFloat(pad))
+                ))
+                if localActiveOccluders.count == 8 { break }
             }
 
             // 1. Inactive tiled windows: 90-degree spandrel caps + optional inactive border + optional dim_inactive
@@ -523,13 +559,28 @@ public final class MetalOverlayCoordinator: NSObject {
                     dimFillAlpha: 0.0,
                     squareCorners: isSquare,
                     nativeWindowRadius: nativeR,
-                    zLayer: state.activeIsFloating ? 1 : 0
+                    zLayer: 1
                 ))
+            }
+
+            if instances.isEmpty {
+                // Guarantee immediate hardware-level removal in WindowServer even during heavy Genie animations
+                if overlay.alphaValue != 0.0 {
+                    overlay.alphaValue = 0.0
+                }
+                let emptyUniforms = OverlayUniformsGPU(
+                    viewportSize: SIMD2<Float>(Float(overlay.quartzFrame.width), Float(overlay.quartzFrame.height)),
+                    occluderCount: 0,
+                    activeOccluderCount: 0
+                )
+                _ = renderer.render(instances: [], uniforms: emptyUniforms, in: overlay.metalLayer)
+                continue
             }
 
             var uniforms = OverlayUniformsGPU(
                 viewportSize: SIMD2<Float>(Float(overlay.quartzFrame.width), Float(overlay.quartzFrame.height)),
-                occluderCount: UInt32(localOccluders.count)
+                occluderCount: UInt32(localOccluders.count),
+                activeOccluderCount: UInt32(localActiveOccluders.count)
             )
             if localOccluders.count > 0 { uniforms.occluder0 = localOccluders[0] }
             if localOccluders.count > 1 { uniforms.occluder1 = localOccluders[1] }
@@ -540,15 +591,33 @@ public final class MetalOverlayCoordinator: NSObject {
             if localOccluders.count > 6 { uniforms.occluder6 = localOccluders[6] }
             if localOccluders.count > 7 { uniforms.occluder7 = localOccluders[7] }
 
-            renderer.render(
+            if localActiveOccluders.count > 0 { uniforms.activeOccluder0 = localActiveOccluders[0] }
+            if localActiveOccluders.count > 1 { uniforms.activeOccluder1 = localActiveOccluders[1] }
+            if localActiveOccluders.count > 2 { uniforms.activeOccluder2 = localActiveOccluders[2] }
+            if localActiveOccluders.count > 3 { uniforms.activeOccluder3 = localActiveOccluders[3] }
+            if localActiveOccluders.count > 4 { uniforms.activeOccluder4 = localActiveOccluders[4] }
+            if localActiveOccluders.count > 5 { uniforms.activeOccluder5 = localActiveOccluders[5] }
+            if localActiveOccluders.count > 6 { uniforms.activeOccluder6 = localActiveOccluders[6] }
+            if localActiveOccluders.count > 7 { uniforms.activeOccluder7 = localActiveOccluders[7] }
+
+            let rendered = renderer.render(
                 instances: instances,
                 uniforms: uniforms,
                 in: overlay.metalLayer
             )
+            if rendered {
+                if overlay.alphaValue < 1.0 {
+                    overlay.alphaValue = 1.0
+                }
+            } else {
+                didDropDrawable = true
+            }
         }
 
+        needsRedraw = didDropDrawable
+
         // Pause displayLink immediately once stationary so idle CPU & GPU drop to 0.0%
-        if !wantsContinuousFrames || !hasAnyDecorations {
+        if !didDropDrawable && (!wantsContinuousFrames || !hasAnyDecorations) {
             link.isPaused = true
         }
     }
