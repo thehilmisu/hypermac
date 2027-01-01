@@ -1029,4 +1029,183 @@ final class HyperMacTests: XCTestCase {
         XCTAssertLessThanOrEqual(adjustedBottomRight.maxX, 1342, "Bottom-Right Preview must stay inside 10pt outer screen margin")
         XCTAssertLessThan(adjustedLeft.maxX, adjustedBottomRight.minX, "Left pane must shrink cleanly without overlap")
     }
+
+    // MARK: - New & externally opened windows
+
+    private func makeManager(
+        _ driver: MockWindowDriver,
+        monitors: [MonitorDescriptor] = [MonitorDescriptor(id: 1, name: "Main", frame: CGRect(x: 0, y: 0, width: 1440, height: 900))]
+    ) -> WorkspaceManager {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        var cfg = HyperConfig.withOmarchyDefaults()
+        cfg.animationsEnabled = false
+        let mgr = WorkspaceManager(
+            config: cfg,
+            driver: driver,
+            parkedJournal: ParkedWindowJournal(journalURL: dir.appendingPathComponent("p.json")),
+            sessionStore: WorkspaceSessionStore(sessionURL: dir.appendingPathComponent("s.json"))
+        )
+        mgr.updateMonitors(monitors)
+        return mgr
+    }
+
+    private func window(
+        _ id: UInt32, pid: Int32, app: String = "App", title: String = "", subrole: String = "AXStandardWindow",
+        frame: CGRect = CGRect(x: 100, y: 100, width: 700, height: 500)
+    ) -> WindowMetadata {
+        WindowMetadata(windowId: id, pid: pid, bundleId: "test.\(app)", appName: app, title: title, subrole: subrole, currentFrame: frame)
+    }
+
+    /// A snapshot taken `offset` seconds from now.
+    private func scan(_ windows: [WindowMetadata], offset: TimeInterval = 0, otherSpace: Set<UInt32> = []) -> WindowScanResult {
+        WindowScanResult(windows: windows, otherSpaceWindowIds: otherSpace, capturedAt: ProcessInfo.processInfo.systemUptime + offset)
+    }
+
+    func testNewWindowReceivesRealKeyboardFocusButHelperPanelsDoNot() {
+        let driver = MockWindowDriver()
+        let mgr = makeManager(driver)
+        let term = window(1, pid: 10), tool = window(2, pid: 20)
+        mgr.reconcileWindows([term])
+        mgr.reconcileWindows([term, tool])
+        XCTAssertEqual(mgr.focusedWindowId, 2)
+        XCTAssertEqual(driver.focusedWindowId, 2, "Keyboard focus must follow the border to a window opened from a CLI")
+
+        mgr.reconcileWindows([term, tool, window(3, pid: 30, subrole: "AXFloatingWindow")])
+        XCTAssertEqual(mgr.focusedWindowId, 2)
+        XCTAssertEqual(driver.focusedWindowId, 2)
+    }
+
+    func testBackgroundWindowClosingDoesNotStealFocus() {
+        let driver = MockWindowDriver()
+        let mgr = makeManager(driver)
+        let a = window(1, pid: 10), b = window(2, pid: 20)
+        mgr.reconcileWindows([a, b])
+        mgr.focusSpecificWindow(1)
+        driver.focusedWindowId = nil
+        mgr.reconcileWindows([a])
+        XCTAssertEqual(mgr.focusedWindowId, 1)
+        XCTAssertNil(driver.focusedWindowId, "Focus did not change, so nothing may be raised")
+    }
+
+    func testTiledWindowThatRestoresItsOwnFrameIsPutBackButNotForever() throws {
+        let driver = MockWindowDriver()
+        let mgr = makeManager(driver)
+        let stubborn = window(1, pid: 10)
+        mgr.reconcileWindows(scan([stubborn]))
+        let target = try XCTUnwrap(mgr.windows[1]?.targetFrame)
+
+        driver.appliedFrames = [:]
+        mgr.reconcileWindows(scan([stubborn], offset: 0.1))
+        XCTAssertNil(driver.appliedFrames[1], "A snapshot this fresh may predate our own move")
+
+        var corrections = 0
+        for step in 1...8 {
+            driver.appliedFrames = [:]
+            mgr.reconcileWindows(scan([stubborn], offset: Double(step)))
+            if let applied = driver.appliedFrames[1] {
+                XCTAssertEqual(applied, target)
+                corrections += 1
+            }
+        }
+        XCTAssertEqual(corrections, 3)
+    }
+
+    func testOutdatedOrInvalidSnapshotNeverDropsWindows() {
+        let mgr = makeManager(MockWindowDriver())
+        let a = window(1, pid: 10), b = window(2, pid: 20)
+        mgr.reconcileWindows(scan([a, b]))
+        mgr.reconcileWindows(scan([a], offset: -1))
+        mgr.reconcileWindows(WindowScanResult(windows: [], isValid: false))
+        XCTAssertEqual(Set(mgr.windows.keys), [1, 2])
+    }
+
+    func testLateTitleStillTriggersWindowRuleUnlessUserChoseOtherwise() {
+        let mgr = makeManager(MockWindowDriver())
+        let editor = window(1, pid: 10)
+        var game = window(2, pid: 20, app: "Godot"), game2 = window(3, pid: 20, app: "Godot")
+        mgr.reconcileWindows([editor, game, game2])
+        XCTAssertEqual(mgr.windows[2]?.placement, .tiled)
+        mgr.focusSpecificWindow(3)
+        mgr.toggleFocusedFloating()
+        mgr.toggleFocusedFloating()
+
+        game.title = "Game (DEBUG)"
+        game2.title = "Game (DEBUG)"
+        mgr.reconcileWindows([editor, game, game2])
+        XCTAssertEqual(mgr.windows[2]?.placement, .floating)
+        XCTAssertEqual(mgr.windows[2]?.targetFrame.size, CGSize(width: 700, height: 500))
+        XCTAssertEqual(mgr.windows[3]?.placement, .tiled)
+        XCTAssertEqual(mgr.workspaces[1]?.dwindleTree?.contains(2), false)
+    }
+
+    func testSwitchingNativeTabsKeepsTheTileInPlace() {
+        let driver = MockWindowDriver()
+        let mgr = makeManager(driver)
+        let windows = [window(1, pid: 10), window(2, pid: 20), window(3, pid: 30)]
+        mgr.reconcileWindows(windows)
+        let before = mgr.windows.mapValues(\.targetFrame)
+
+        var newTab = window(99, pid: 10)
+        newTab.currentFrame = before[1]!
+        mgr.reconcileWindows([newTab, windows[1], windows[2]])
+        XCTAssertNil(mgr.windows[1])
+        XCTAssertEqual(mgr.windows[99]?.targetFrame, before[1])
+        XCTAssertEqual(mgr.windows[2]?.targetFrame, before[2])
+        XCTAssertEqual(mgr.windows[3]?.targetFrame, before[3])
+
+        var oldTab = windows[0]
+        oldTab.currentFrame = before[1]!
+        mgr.reconcileWindows([oldTab, windows[1], windows[2]])
+        XCTAssertEqual(mgr.windows.mapValues(\.targetFrame), before)
+    }
+
+    func testSwitchingMacOSSpaceKeepsLayoutAndWorkspaces() {
+        let driver = MockWindowDriver()
+        let mgr = makeManager(driver)
+        let windows = [window(1, pid: 10), window(2, pid: 20), window(3, pid: 30)]
+        mgr.reconcileWindows(windows)
+        mgr.focusSpecificWindow(3)
+        mgr.moveFocusedWindow(toWorkspace: 4, followFocus: false)
+        let before = mgr.windows.mapValues(\.targetFrame)
+        var becameEmpty = false
+        mgr.onActiveWorkspaceBecameEmpty = { becameEmpty = true }
+
+        mgr.reconcileWindows(scan([], otherSpace: [1, 2, 3]))
+        XCTAssertFalse(becameEmpty, "Must not steal focus from a fullscreen app")
+        XCTAssertNil(mgr.tickAnimations().activeWindowFrame)
+
+        mgr.reconcileWindows(scan(windows, offset: 1))
+        XCTAssertEqual(mgr.windows.mapValues(\.targetFrame), before)
+        XCTAssertEqual(mgr.windows[3]?.workspaceId, 4)
+        XCTAssertEqual(mgr.currentActiveWorkspaceId(), 1)
+    }
+
+    func testSizeReportForAnOutdatedFrameDoesNotSkewTheSplit() throws {
+        let mgr = makeManager(MockWindowDriver())
+        let a = window(1, pid: 10), b = window(2, pid: 20)
+        mgr.reconcileWindows([a])
+        let fullSize = try XCTUnwrap(mgr.windows[1]?.targetFrame)
+        mgr.reconcileWindows([a, b])
+        let before = mgr.windows.mapValues(\.targetFrame)
+        mgr.handleObservedActualFrame(windowId: 1, requestedFrame: fullSize, actualFrame: fullSize)
+        XCTAssertEqual(mgr.windows.mapValues(\.targetFrame), before)
+    }
+
+    func testNewTiledWindowOpensOnFocusedMonitor() {
+        let mgr = makeManager(MockWindowDriver(), monitors: [
+            MonitorDescriptor(id: 1, name: "Left", frame: CGRect(x: 0, y: 0, width: 1440, height: 900)),
+            MonitorDescriptor(id: 2, name: "Right", frame: CGRect(x: 1440, y: 0, width: 1440, height: 900))
+        ])
+        let term = window(1, pid: 10)
+        mgr.reconcileWindows([term])
+        let onRight = CGRect(x: 1600, y: 100, width: 700, height: 500)
+        mgr.reconcileWindows([
+            term,
+            window(2, pid: 20, frame: onRight),
+            window(3, pid: 30, subrole: "AXDialog", frame: onRight)
+        ])
+        XCTAssertEqual(mgr.windows[2]?.workspaceId, 1)
+        XCTAssertEqual(mgr.windows[3]?.workspaceId, 2, "Dialogs stay where their parent window is")
+    }
 }

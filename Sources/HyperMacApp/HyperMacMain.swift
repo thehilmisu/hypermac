@@ -25,6 +25,9 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
     private var sigTermSource: DispatchSourceSignal?
     private var didCleanShutdown = false
     private var didRunExecOnce = false
+    /// Incremented on every external focus change; invalidates a postponed workspace switch.
+    private var activationToken = 0
+    private var heldActivationPid: Int32?
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         ProcessInfo.processInfo.disableAutomaticTermination("HyperMac Window Compositor")
@@ -128,10 +131,25 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
             }
         }
         axService.onExternalWindowFocused = { [weak self] wid, pid, source in
-            self?.workspaceManager.handleExternalWindowActivated(windowId: wid, pid: pid, source: source)
+            self?.handleExternalFocus(windowId: wid, pid: pid, source: source)
         }
-        axService.onActualFrameCommitted = { [weak self] wid, actualRect in
-            self?.workspaceManager.handleObservedActualFrame(windowId: wid, actualFrame: actualRect)
+        axService.onActualFrameCommitted = { [weak self] wid, requestedRect, actualRect in
+            self?.workspaceManager.handleObservedActualFrame(windowId: wid, requestedFrame: requestedRect, actualFrame: actualRect)
+        }
+        workspaceManager.onExternalFocusSuppressed = { [weak self] remaining in
+            DispatchQueue.main.asyncAfter(deadline: .now() + remaining + 0.05) {
+                guard let self,
+                      let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                      pid != ProcessInfo.processInfo.processIdentifier,
+                      let wid = self.axService.focusedWindowId(for: pid) else { return }
+                self.workspaceManager.syncFocus(toFrontmostWindow: wid)
+            }
+        }
+        workspaceManager.onNewWindowsAdopted = { [weak self] in
+            // Apps often restore their own window frame or title right after opening: check again once that is done
+            for delay in [0.35, 1.0, 2.2] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { self?.axService.onWindowsChanged?() }
+            }
         }
         axService.startObservingWorkspaceNotifications()
 
@@ -246,6 +264,44 @@ public final class AppCoordinator: NSObject, NSApplicationDelegate {
                 isError: false,
                 duration: 5.0
             )
+        }
+    }
+
+    /// `open file.png` in a terminal activates the app before its new window exists, while its focused window is still an
+    /// old one on another workspace. Following that activation at once would drag the user (and the new window) there.
+    /// Activations the user clearly made themselves (Cmd+Tab, Dock click) are followed immediately.
+    private func handleExternalFocus(windowId: UInt32, pid: Int32, source: ExternalFocusSource) {
+        // Companion event of an activation that is still being held back
+        if source == .axFocusedWindowChanged, pid == heldActivationPid,
+           workspaceManager.activationWouldSwitchWorkspace(windowId: windowId) {
+            return
+        }
+        activationToken += 1
+        heldActivationPid = nil
+        guard source == .appActivation,
+              workspaceManager.activationWouldSwitchWorkspace(windowId: windowId),
+              !Self.userJustSwitchedApps() else {
+            workspaceManager.handleExternalWindowActivated(windowId: windowId, pid: pid, source: source)
+            return
+        }
+
+        let token = activationToken
+        heldActivationPid = pid
+        let workspaceBefore = workspaceManager.currentActiveWorkspaceId()
+        axService.onWindowsChanged?()
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(500)) { [weak self] in
+            guard let self, self.activationToken == token else { return }
+            self.heldActivationPid = nil
+            guard self.workspaceManager.currentActiveWorkspaceId() == workspaceBefore,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+            let current = self.axService.focusedWindowId(for: pid) ?? windowId
+            self.workspaceManager.handleExternalWindowActivated(windowId: current, pid: pid, source: source)
+        }
+    }
+
+    private static func userJustSwitchedApps() -> Bool {
+        [CGEventType.leftMouseDown, .leftMouseUp, .flagsChanged].contains {
+            CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) < 0.6
         }
     }
 

@@ -48,19 +48,67 @@ public struct WindowScanResult: Equatable, Sendable {
     public var unresponsiveWindowIds: Set<UInt32>
     /// Window IDs currently minimized to the Dock (`AXMinimized == true`).
     public var minimizedWindowIds: Set<UInt32>
+    /// Windows that still exist but live on a different macOS Space (incl. while a native-fullscreen Space is active).
+    /// AX only lists windows of the current Space, so these must not be mistaken for closed windows.
+    public var otherSpaceWindowIds: Set<UInt32>
+    /// `systemUptime` when the scan started. Lets the manager ignore snapshots older than its own latest state.
+    public var capturedAt: TimeInterval?
+    /// `false` when the scan could not run at all (e.g. Accessibility permission momentarily unavailable).
+    public var isValid: Bool
 
     public init(
         windows: [WindowMetadata],
         hiddenPids: Set<Int32> = [],
         unresponsivePids: Set<Int32> = [],
         unresponsiveWindowIds: Set<UInt32> = [],
-        minimizedWindowIds: Set<UInt32> = []
+        minimizedWindowIds: Set<UInt32> = [],
+        otherSpaceWindowIds: Set<UInt32> = [],
+        capturedAt: TimeInterval? = nil,
+        isValid: Bool = true
     ) {
         self.windows = windows
         self.hiddenPids = hiddenPids
         self.unresponsivePids = unresponsivePids
         self.unresponsiveWindowIds = unresponsiveWindowIds
         self.minimizedWindowIds = minimizedWindowIds
+        self.otherSpaceWindowIds = otherSpaceWindowIds
+        self.capturedAt = capturedAt
+        self.isValid = isValid
+    }
+}
+
+/// Read-only WindowServer queries for macOS Space membership. Symbols are resolved dynamically so a macOS release
+/// that drops them merely disables the other-Space detection.
+enum SpaceInspector {
+    private typealias MainConnectionFn = @convention(c) () -> Int32
+    private typealias SpacesForWindowsFn = @convention(c) (Int32, Int32, CFArray) -> Unmanaged<CFArray>?
+    private typealias DisplaySpacesFn = @convention(c) (Int32) -> Unmanaged<CFArray>?
+
+    private static let functions: (MainConnectionFn, SpacesForWindowsFn, DisplaySpacesFn)? = {
+        let handle = UnsafeMutableRawPointer(bitPattern: -2) // RTLD_DEFAULT
+        guard let main = dlsym(handle, "CGSMainConnectionID"),
+              let spaces = dlsym(handle, "CGSCopySpacesForWindows"),
+              let displays = dlsym(handle, "CGSCopyManagedDisplaySpaces") else { return nil }
+        return (
+            unsafeBitCast(main, to: MainConnectionFn.self),
+            unsafeBitCast(spaces, to: SpacesForWindowsFn.self),
+            unsafeBitCast(displays, to: DisplaySpacesFn.self)
+        )
+    }()
+
+    /// Returns the subset of `windowIds` that belongs exclusively to Spaces not currently shown on any display.
+    static func windowsOnOtherSpaces(_ windowIds: Set<UInt32>) -> Set<UInt32> {
+        guard !windowIds.isEmpty, let (mainConnection, spacesForWindows, displaySpaces) = functions else { return [] }
+        let cid = mainConnection()
+        guard let displays = displaySpaces(cid)?.takeRetainedValue() as? [[String: Any]] else { return [] }
+        let current = Set(displays.compactMap {
+            (($0["Current Space"] as? [String: Any])?["id64"] as? NSNumber)?.uint64Value
+        })
+        guard !current.isEmpty else { return [] }
+        return windowIds.filter { wid in
+            let spaces = spacesForWindows(cid, 7, [NSNumber(value: wid)] as CFArray)?.takeRetainedValue() as? [NSNumber] ?? []
+            return !spaces.isEmpty && !spaces.contains { current.contains($0.uint64Value) }
+        }
     }
 }
 
@@ -94,19 +142,31 @@ public enum ExternalFocusSource: Equatable, Sendable {
 public final class LiveAXWindowService: WindowDriverProtocol {
     public var onWindowsChanged: (() -> Void)?
     public var onExternalWindowFocused: ((UInt32, Int32, ExternalFocusSource) -> Void)?
-    /// Fired after a final frame snap when macOS clamped the window to a minimum/maximum size different from `target`.
-    public var onActualFrameCommitted: ((UInt32, CGRect) -> Void)?
+    /// Fired after a final frame snap when macOS clamped the window to a minimum/maximum size different from the
+    /// requested frame: `(windowId, requestedFrame, actualFrame)`.
+    public var onActualFrameCommitted: ((UInt32, CGRect, CGRect) -> Void)?
 
     private var elementByWindowId: [UInt32: AXUIElement] = [:]
     private var observersByPid: [Int32: AXObserver] = [:]
     private var perPidQueues: [Int32: DispatchQueue] = [:]
-    private var pendingFrames: [UInt32: CGRect] = [:]
+    /// Latest requested frame per window. The generation increases on every move/park request so that older queued
+    /// writes and delayed verifications can never overwrite a newer request.
+    private var desiredFrames: [UInt32: (generation: UInt64, frame: CGRect)] = [:]
+    private var frameGeneration: UInt64 = 0
     private var inFlightWindows: Set<UInt32> = []
     private var laggyPids: Set<Int32> = []
 
     /// Dedicated off-main-thread scanner queue so slow/frozen apps never stall UI or keyboard input.
     private let scanQueue = DispatchQueue(label: "com.hypermac.ax-scanner", qos: .userInitiated)
     private var pendingScanWorkItem: DispatchWorkItem?
+    private var pendingScanDeadline: TimeInterval = 0
+    private var lastScanFinishedAt: TimeInterval = 0
+    /// Number of follow-up scans already spent on on-screen windows that AX does not describe yet (scanQueue/scan only).
+    private var followUpAttempts: [UInt32: Int] = [:]
+    private static let followUpDelaysMs = [80, 120, 180, 250, 300, 400, 500, 700, 1000, 1500]
+    private var observerRetryPids: Set<Int32> = []
+    /// Windows with a per-window destroyed/miniaturized notification (main thread only).
+    private var destructionObservedIds: Set<UInt32> = []
     private var lastObservedLayer0Ids: Set<UInt32> = []
     private let lock = NSLock()
     private let ownPid = ProcessInfo.processInfo.processIdentifier
@@ -153,7 +213,8 @@ public final class LiveAXWindowService: WindowDriverProtocol {
     public func startObservingWorkspaceNotifications() {
         let wsCenter = NSWorkspace.shared.notificationCenter
         wsCenter.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] note in
-            if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+            if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+               app.activationPolicy == .regular, app.processIdentifier != self?.ownPid {
                 self?.registerAXObserver(for: app.processIdentifier)
             }
             self?.onWindowsChanged?()
@@ -191,24 +252,56 @@ public final class LiveAXWindowService: WindowDriverProtocol {
         }
     }
 
-    /// Coalesces rapid bursts of AX notifications into a single off-main-thread window scan.
+    /// Coalesces rapid bursts of AX notifications into a single off-main-thread window scan. A request never postpones
+    /// an already scheduled earlier scan, so a continuous event stream (animations, title spinners) cannot starve scanning.
     public func requestAsyncScan(debounceMs: Int = 25, completion: @escaping (WindowScanResult) -> Void) {
         scanQueue.async { [weak self] in
             guard let self else { return }
+            var deadline = ProcessInfo.processInfo.systemUptime + Double(max(0, debounceMs)) / 1000.0
+            if debounceMs > 0 {
+                // Breathing room between scans while events stream in continuously (e.g. during a window drag)
+                deadline = max(deadline, self.lastScanFinishedAt + 0.08)
+            }
+            if self.pendingScanWorkItem != nil && self.pendingScanDeadline <= deadline {
+                return
+            }
             self.pendingScanWorkItem?.cancel()
             let work = DispatchWorkItem { [weak self] in
                 guard let self else { return }
+                self.pendingScanWorkItem = nil
                 let snapshot = self.scanWindowSnapshot()
+                self.lastScanFinishedAt = ProcessInfo.processInfo.systemUptime
                 DispatchQueue.main.async {
                     completion(snapshot)
                 }
             }
             self.pendingScanWorkItem = work
+            self.pendingScanDeadline = deadline
             if debounceMs <= 0 {
                 work.perform()
             } else {
-                self.scanQueue.asyncAfter(deadline: .now() + .milliseconds(debounceMs), execute: work)
+                let delay = max(0, deadline - ProcessInfo.processInfo.systemUptime)
+                self.scanQueue.asyncAfter(deadline: .now() + delay, execute: work)
             }
+        }
+    }
+
+    /// Windows opened by freshly launched or command-line processes are often visible before their app answers AX
+    /// (or before it becomes a regular app). Re-scan with backoff until they resolve, giving up after a few attempts.
+    private func scheduleFollowUpScan(unresolvedIds: Set<UInt32>, onScreenIds: Set<UInt32>) {
+        lock.lock()
+        followUpAttempts = followUpAttempts.filter { onScreenIds.contains($0.key) }
+        var nextDelayMs: Int?
+        for wid in unresolvedIds {
+            let attempt = followUpAttempts[wid] ?? 0
+            guard attempt < Self.followUpDelaysMs.count else { continue }
+            followUpAttempts[wid] = attempt + 1
+            nextDelayMs = min(nextDelayMs ?? Int.max, Self.followUpDelaysMs[attempt])
+        }
+        lock.unlock()
+        guard let nextDelayMs else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(nextDelayMs)) { [weak self] in
+            self?.onWindowsChanged?()
         }
     }
 
@@ -238,8 +331,9 @@ public final class LiveAXWindowService: WindowDriverProtocol {
 
     public func scanWindowSnapshot() -> WindowScanResult {
         guard isAccessibilityTrusted() else {
-            return WindowScanResult(windows: [])
+            return WindowScanResult(windows: [], isValid: false)
         }
+        let capturedAt = ProcessInfo.processInfo.systemUptime
 
         // Snapshot running regular apps cleanly
         let runningApps: [(pid: Int32, isHidden: Bool, isTerminated: Bool, bundleId: String, appName: String, execPath: String)]
@@ -262,147 +356,89 @@ public final class LiveAXWindowService: WindowDriverProtocol {
         }
 
         var onScreenLayer0Ids = Set<UInt32>()
+        var onScreenCandidateIds = Set<UInt32>()
         if let infoList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
             for entry in infoList {
                 let layer = entry[kCGWindowLayer as String] as? Int ?? -1
                 if layer == 0, let num = entry[kCGWindowNumber as String] as? UInt32 {
                     onScreenLayer0Ids.insert(num)
+                    if entry[kCGWindowOwnerPID as String] as? Int32 != ownPid,
+                       (entry[kCGWindowAlpha as String] as? Double ?? 1) > 0.01,
+                       let bounds = entry[kCGWindowBounds as String] as? NSDictionary,
+                       let rect = CGRect(dictionaryRepresentation: bounds),
+                       rect.width >= 120, rect.height >= 90 {
+                        onScreenCandidateIds.insert(num)
+                    }
                 }
+            }
+        }
+
+        // Query all apps in parallel: each call to a busy app (e.g. a game still loading) blocks until its timeout,
+        // which must not delay noticing the windows of every other app.
+        var appScans = [AppScan](repeating: AppScan(), count: runningApps.count)
+        appScans.withUnsafeMutableBufferPointer { buffer in
+            nonisolated(unsafe) let slots = buffer
+            DispatchQueue.concurrentPerform(iterations: runningApps.count) { index in
+                let app = runningApps[index]
+                guard !app.isHidden else { return }
+                slots[index] = self.scanWindows(
+                    pid: app.pid, bundleId: app.bundleId, appName: app.appName, execPath: app.execPath,
+                    onScreenLayer0Ids: onScreenLayer0Ids
+                )
             }
         }
 
         var discovered: [WindowMetadata] = []
         var seenWindowIds = Set<UInt32>()
         var freshElements: [UInt32: AXUIElement] = [:]
-        var hiddenPids = Set<Int32>()
         var unresponsivePids = Set<Int32>()
         var unresponsiveWindowIds = Set<UInt32>()
         var minimizedWindowIds = Set<UInt32>()
-        var newlyObservedPids: [Int32] = []
+        for (app, scan) in zip(runningApps, appScans) {
+            discovered += scan.windows
+            seenWindowIds.formUnion(scan.seenWindowIds)
+            freshElements.merge(scan.elements) { current, _ in current }
+            if scan.isUnresponsive { unresponsivePids.insert(app.pid) }
+            unresponsiveWindowIds.formUnion(scan.unresponsiveWindowIds)
+            minimizedWindowIds.formUnion(scan.minimizedWindowIds)
+        }
+        let hiddenPids = Set(runningApps.filter(\.isHidden).map(\.pid))
+        lock.lock()
+        let newlyObservedPids = runningApps.map(\.pid).filter { observersByPid[$0] == nil }
+        lock.unlock()
 
-        for appInfo in runningApps {
-            let pid = appInfo.pid
-            lock.lock()
-            let needsObserver = (observersByPid[pid] == nil)
-            lock.unlock()
-            if needsObserver {
-                newlyObservedPids.append(pid)
-            }
-
-            if appInfo.isHidden {
-                hiddenPids.insert(pid)
-                continue
-            }
-
-            let appElement = AXUIElementCreateApplication(pid)
-            // Cap per-process AX IPC timeout to 150ms so one beachballing app never stalls scanning
-            AXUIElementSetMessagingTimeout(appElement, 0.15)
-
-            var windowsRef: CFTypeRef?
-            let copyErr = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef)
-            if copyErr != .success {
-                if copyErr == .cannotComplete {
-                    unresponsivePids.insert(pid)
-                }
-                continue
-            }
-            guard let axWindows = windowsRef as? [AXUIElement] else { continue }
-
-            for winElem in axWindows {
-                AXUIElementSetMessagingTimeout(winElem, 0.12)
-                var wid: CGWindowID = 0
-                let widErr = _AXUIElementGetWindow(winElem, &wid)
-                if widErr == .cannotComplete {
-                    unresponsivePids.insert(pid)
-                    continue
-                }
-                guard widErr == .success, wid != 0 else { continue }
-                guard seenWindowIds.insert(wid).inserted else { continue }
-
-                let minCheck = Self.readBoolResult(winElem, kAXMinimizedAttribute)
-                if minCheck.timedOut {
-                    unresponsiveWindowIds.insert(wid)
-                    unresponsivePids.insert(pid)
-                    continue
-                }
-                if minCheck.value == true {
-                    freshElements[wid] = winElem
-                    minimizedWindowIds.insert(wid)
-                    continue
-                }
-
-                let roleCheck = Self.readStringResult(winElem, kAXRoleAttribute)
-                let subroleCheck = Self.readStringResult(winElem, kAXSubroleAttribute)
-                if roleCheck.timedOut || subroleCheck.timedOut {
-                    unresponsiveWindowIds.insert(wid)
-                    unresponsivePids.insert(pid)
-                    continue
-                }
-                let role = roleCheck.value ?? "AXWindow"
-                let subrole = subroleCheck.value ?? "AXStandardWindow"
-                if role != "AXWindow" { continue }
-                if subrole == "AXUnknown" || subrole == "AXDesktop" { continue }
-
-                let frameCheck = Self.readFrameResult(winElem)
-                if frameCheck.timedOut {
-                    unresponsiveWindowIds.insert(wid)
-                    unresponsivePids.insert(pid)
-                    continue
-                }
-                guard let frame = frameCheck.frame, frame.width >= 120, frame.height >= 90 else {
-                    continue
-                }
-
-                let titleCheck = Self.readStringResult(winElem, kAXTitleAttribute)
-                if titleCheck.timedOut {
-                    unresponsiveWindowIds.insert(wid)
-                    unresponsivePids.insert(pid)
-                    continue
-                }
-                let title = titleCheck.value ?? ""
-                let isNativeFS = Self.readBoolResult(winElem, "AXFullScreen").value == true
-                var sizeSettable: DarwinBoolean = false
-                let settableErr = AXUIElementIsAttributeSettable(winElem, kAXSizeAttribute as CFString, &sizeSettable)
-                if settableErr == .cannotComplete {
-                    unresponsiveWindowIds.insert(wid)
-                    unresponsivePids.insert(pid)
-                    continue
-                }
-                let resizable = (settableErr == .success) && sizeSettable.boolValue
-
-                if title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !resizable && (frame.width < 220 || frame.height < 160) {
-                    continue
-                }
-
-                lock.lock()
-                let wasTracked = elementByWindowId[wid] != nil
-                lock.unlock()
-                if !onScreenLayer0Ids.contains(wid) && !wasTracked {
-                    continue
-                }
-
-                freshElements[wid] = winElem
-                discovered.append(WindowMetadata(
-                    windowId: wid,
-                    pid: pid,
-                    bundleId: appInfo.bundleId,
-                    appName: appInfo.appName,
-                    executablePath: appInfo.execPath,
-                    title: title,
-                    role: role,
-                    subrole: subrole,
-                    isResizable: resizable,
-                    isNativeFullscreen: isNativeFS,
-                    currentFrame: frame
-                ))
+        var existingIds = onScreenLayer0Ids
+        if let all = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] {
+            for entry in all {
+                if let num = entry[kCGWindowNumber as String] as? UInt32 { existingIds.insert(num) }
             }
         }
 
         lock.lock()
+        let previouslyTracked = Set(elementByWindowId.keys)
+        for wid in previouslyTracked where !existingIds.contains(wid) && !seenWindowIds.contains(wid) {
+            elementByWindowId.removeValue(forKey: wid)
+            desiredFrames.removeValue(forKey: wid)
+        }
         for (k, v) in freshElements {
             elementByWindowId[k] = v
         }
         lock.unlock()
+
+        // Known windows AX did not list this time, although they still exist
+        let missing = previouslyTracked.intersection(existingIds).subtracting(seenWindowIds)
+        // Still drawn on screen: a transient AX omission or a closing animation. Keep it until the WindowServer agrees.
+        unresponsiveWindowIds.formUnion(missing.intersection(onScreenLayer0Ids))
+        let otherSpaceIds = SpaceInspector.windowsOnOtherSpaces(missing.subtracting(onScreenLayer0Ids))
+
+        scheduleFollowUpScan(
+            unresolvedIds: onScreenCandidateIds.subtracting(freshElements.keys),
+            onScreenIds: onScreenLayer0Ids
+        )
+        let discoveredPids = discovered.map { ($0.windowId, $0.pid) }
+        DispatchQueue.main.async { [weak self] in
+            self?.observeWindowDestruction(discoveredPids, existingIds: existingIds)
+        }
 
         if !newlyObservedPids.isEmpty {
             DispatchQueue.main.async { [weak self] in
@@ -417,8 +453,110 @@ public final class LiveAXWindowService: WindowDriverProtocol {
             hiddenPids: hiddenPids,
             unresponsivePids: unresponsivePids,
             unresponsiveWindowIds: unresponsiveWindowIds,
-            minimizedWindowIds: minimizedWindowIds
+            minimizedWindowIds: minimizedWindowIds,
+            otherSpaceWindowIds: otherSpaceIds,
+            capturedAt: capturedAt
         )
+    }
+
+    private struct AppScan {
+        var windows: [WindowMetadata] = []
+        var elements: [UInt32: AXUIElement] = [:]
+        var seenWindowIds = Set<UInt32>()
+        var minimizedWindowIds = Set<UInt32>()
+        var unresponsiveWindowIds = Set<UInt32>()
+        /// Set on the first timeout, which also ends the scan of this app: its known windows are all kept as they are.
+        var isUnresponsive = false
+    }
+
+    private func scanWindows(
+        pid: Int32, bundleId: String, appName: String, execPath: String, onScreenLayer0Ids: Set<UInt32>
+    ) -> AppScan {
+        var out = AppScan()
+        let appElement = AXUIElementCreateApplication(pid)
+        // Cap per-process AX IPC timeout to 150ms so one beachballing app never stalls scanning
+        AXUIElementSetMessagingTimeout(appElement, 0.15)
+
+        var windowsRef: CFTypeRef?
+        let copyErr = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef)
+        if copyErr != .success {
+            // Only "no value" means the app really has no windows; any other error (timeouts, or an app still
+            // starting up) says nothing about them, so they must not be treated as closed.
+            if copyErr != .noValue {
+                out.isUnresponsive = true
+            }
+            return out
+        }
+        guard let axWindows = windowsRef as? [AXUIElement] else { return out }
+
+        for winElem in axWindows {
+            AXUIElementSetMessagingTimeout(winElem, 0.12)
+            var wid: CGWindowID = 0
+            let widErr = _AXUIElementGetWindow(winElem, &wid)
+            if widErr == .cannotComplete {
+                out.isUnresponsive = true
+                return out
+            }
+            guard widErr == .success, wid != 0 else { continue }
+            guard out.seenWindowIds.insert(wid).inserted else { continue }
+
+            guard let attributes = Self.readWindowAttributes(winElem) else {
+                out.unresponsiveWindowIds.insert(wid)
+                out.isUnresponsive = true
+                return out
+            }
+            if attributes.isMinimized {
+                out.elements[wid] = winElem
+                out.minimizedWindowIds.insert(wid)
+                continue
+            }
+
+            let role = attributes.role ?? "AXWindow"
+            let subrole = attributes.subrole ?? "AXStandardWindow"
+            if role != "AXWindow" { continue }
+            if subrole == "AXUnknown" || subrole == "AXDesktop" { continue }
+
+            guard let frame = attributes.frame, frame.width >= 120, frame.height >= 90 else {
+                continue
+            }
+            let title = attributes.title ?? ""
+            let isNativeFS = attributes.isFullscreen
+            var sizeSettable: DarwinBoolean = false
+            let settableErr = AXUIElementIsAttributeSettable(winElem, kAXSizeAttribute as CFString, &sizeSettable)
+            if settableErr == .cannotComplete {
+                out.unresponsiveWindowIds.insert(wid)
+                out.isUnresponsive = true
+                return out
+            }
+            let resizable = (settableErr == .success) && sizeSettable.boolValue
+
+            if title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !resizable && (frame.width < 220 || frame.height < 160) {
+                continue
+            }
+
+            lock.lock()
+            let wasTracked = elementByWindowId[wid] != nil
+            lock.unlock()
+            if !onScreenLayer0Ids.contains(wid) && !wasTracked {
+                continue
+            }
+
+            out.elements[wid] = winElem
+            out.windows.append(WindowMetadata(
+                windowId: wid,
+                pid: pid,
+                bundleId: bundleId,
+                appName: appName,
+                executablePath: execPath,
+                title: title,
+                role: role,
+                subrole: subrole,
+                isResizable: resizable,
+                isNativeFullscreen: isNativeFS,
+                currentFrame: frame
+            ))
+        }
+        return out
     }
 
     /// Ultra-fast (~30µs) WindowServer query for live 120 Hz tracking during native macOS titlebar drags & corner resizes.
@@ -435,18 +573,16 @@ public final class LiveAXWindowService: WindowDriverProtocol {
 
     public func applyFrame(_ frame: CGRect, to windowId: UInt32, pid: Int32, isFinalSnap: Bool) {
         lock.lock()
-        guard let elem = elementByWindowId[windowId] else {
-            lock.unlock()
-            return
-        }
-        let isLaggy = laggyPids.contains(pid)
-        if isLaggy && !isFinalSnap {
+        guard let elem = elementByWindowId[windowId],
+              isFinalSnap || !laggyPids.contains(pid) else {
             lock.unlock()
             return
         }
 
-        pendingFrames[windowId] = frame
+        frameGeneration += 1
+        desiredFrames[windowId] = (frameGeneration, frame)
         if inFlightWindows.contains(windowId) && !isFinalSnap {
+            // The write already in flight picks up `desiredFrames` when it finishes
             lock.unlock()
             return
         }
@@ -456,37 +592,63 @@ public final class LiveAXWindowService: WindowDriverProtocol {
 
         queue.async { [weak self] in
             guard let self else { return }
-            self.lock.lock()
-            let target = self.pendingFrames.removeValue(forKey: windowId) ?? frame
-            self.lock.unlock()
+            var written: (generation: UInt64, frame: CGRect)?
+            // Two passes at most: the requested frame, plus whatever arrived while writing it
+            for _ in 0..<2 {
+                self.lock.lock()
+                let next = self.desiredFrames[windowId]
+                self.lock.unlock()
+                guard let next, next.generation != written?.generation else { break }
 
-            let t0 = CFAbsoluteTimeGetCurrent()
-            Self.writeFrame(target, to: elem)
-            let elapsed = CFAbsoluteTimeGetCurrent() - t0
+                let t0 = CFAbsoluteTimeGetCurrent()
+                Self.writeFrame(next.frame, to: elem)
+                let elapsed = CFAbsoluteTimeGetCurrent() - t0
+                written = next
 
+                self.lock.lock()
+                if elapsed > 0.045 {
+                    self.laggyPids.insert(pid)
+                } else if elapsed < 0.014 {
+                    self.laggyPids.remove(pid)
+                }
+                self.lock.unlock()
+            }
             self.lock.lock()
             self.inFlightWindows.remove(windowId)
-            if elapsed > 0.045 {
-                self.laggyPids.insert(pid)
-            } else if elapsed < 0.014 {
-                self.laggyPids.remove(pid)
-            }
-            let followUp = self.pendingFrames.removeValue(forKey: windowId)
             self.lock.unlock()
 
-            if let followUp {
-                Self.writeFrame(followUp, to: elem)
+            if isFinalSnap, let written {
+                self.verifyFinalFrame(written.frame, generation: written.generation, windowId: windowId, elem: elem, queue: queue)
             }
+        }
+    }
 
-            if isFinalSnap, let actual = Self.readFrameResult(elem).frame {
-                let targetExecuted = followUp ?? target
-                if abs(actual.width - targetExecuted.width) > 3.0 || abs(actual.height - targetExecuted.height) > 3.0 {
-                    DispatchQueue.main.async { [weak self] in
-                        self?.onActualFrameCommitted?(windowId, actual)
-                    }
+    /// Apps often resize asynchronously, so a mismatch right after writing is not proof of a size limit.
+    /// Re-apply once after a short delay and only then report the size the window insists on.
+    private func verifyFinalFrame(_ frame: CGRect, generation: UInt64, windowId: UInt32, elem: AXUIElement, queue: DispatchQueue) {
+        guard let first = Self.readFrameResult(elem).frame, Self.sizeDiffers(first, frame) else { return }
+        queue.asyncAfter(deadline: .now() + .milliseconds(70)) { [weak self] in
+            guard let self, self.isCurrentGeneration(generation, windowId: windowId) else { return }
+            guard let settled = Self.readFrameResult(elem).frame, Self.sizeDiffers(settled, frame) else { return }
+            Self.writeFrame(frame, to: elem)
+            queue.asyncAfter(deadline: .now() + .milliseconds(40)) { [weak self] in
+                guard let self, self.isCurrentGeneration(generation, windowId: windowId),
+                      let actual = Self.readFrameResult(elem).frame, Self.sizeDiffers(actual, frame) else { return }
+                DispatchQueue.main.async { [weak self] in
+                    self?.onActualFrameCommitted?(windowId, frame, actual)
                 }
             }
         }
+    }
+
+    private func isCurrentGeneration(_ generation: UInt64, windowId: UInt32) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return desiredFrames[windowId]?.generation == generation
+    }
+
+    private static func sizeDiffers(_ a: CGRect, _ b: CGRect) -> Bool {
+        abs(a.width - b.width) > 3.0 || abs(a.height - b.height) > 3.0
     }
 
     public func applyPositionOnly(_ origin: CGPoint, to windowId: UInt32, pid: Int32) {
@@ -495,6 +657,8 @@ public final class LiveAXWindowService: WindowDriverProtocol {
             lock.unlock()
             return
         }
+        // Supersede any queued frame write so it cannot pull a parked window back on screen
+        desiredFrames.removeValue(forKey: windowId)
         let queue = queueForPidLocked(pid)
         lock.unlock()
 
@@ -684,8 +848,12 @@ public final class LiveAXWindowService: WindowDriverProtocol {
         return q
     }
 
-    private func registerAXObserver(for pid: Int32) {
+    /// Registers for window events of `pid`. An app that is still launching rejects registrations, so failures are
+    /// retried with backoff instead of leaving the app permanently unobserved.
+    private func registerAXObserver(for pid: Int32, attempt: Int = 0) {
         guard isAccessibilityTrusted() else { return }
+        // A retry chain is already running for this app
+        if attempt == 0 && observerRetryPids.contains(pid) { return }
         lock.lock()
         if observersByPid[pid] != nil {
             lock.unlock()
@@ -742,14 +910,53 @@ public final class LiveAXWindowService: WindowDriverProtocol {
             kAXTitleChangedNotification
         ]
         for notif in notifications {
-            AXObserverAddNotification(observer, appElem, notif as CFString, selfPtr)
+            let err = AXObserverAddNotification(observer, appElem, notif as CFString, selfPtr)
+            let isEssential = (notif == kAXWindowCreatedNotification || notif == kAXFocusedWindowChangedNotification)
+            guard err == .cannotComplete || (isEssential && err != .success && err != .notificationAlreadyRegistered) else {
+                continue
+            }
+            // Dropping `observer` here discards the partial registration. Bail out right away: each further call
+            // to an unresponsive app would block the main thread for the full messaging timeout.
+            guard attempt < 6, let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else {
+                if err != .cannotComplete { continue } // Permanently unsupported: keep the notifications that do work
+                observerRetryPids.remove(pid)
+                return
+            }
+            observerRetryPids.insert(pid)
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100 << attempt)) { [weak self] in
+                self?.registerAXObserver(for: pid, attempt: attempt + 1)
+            }
+            return
         }
+        observerRetryPids.remove(pid)
 
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
 
         lock.lock()
         observersByPid[pid] = observer
         lock.unlock()
+
+        if attempt > 0 {
+            // Windows may have opened while the app was not observable yet
+            onWindowsChanged?()
+        }
+    }
+
+    /// Destruction is only reported reliably for notifications registered on the window element itself.
+    private func observeWindowDestruction(_ windows: [(UInt32, Int32)], existingIds: Set<UInt32>) {
+        destructionObservedIds.formIntersection(existingIds)
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        for (wid, pid) in windows where !destructionObservedIds.contains(wid) {
+            lock.lock()
+            let observer = observersByPid[pid]
+            let elem = elementByWindowId[wid]
+            lock.unlock()
+            guard let observer, let elem else { continue }
+            let err = AXObserverAddNotification(observer, elem, kAXUIElementDestroyedNotification as CFString, selfPtr)
+            if err == .success || err == .notificationAlreadyRegistered {
+                destructionObservedIds.insert(wid)
+            }
+        }
     }
 
     private func unregisterAXObserver(for pid: Int32) {
@@ -764,20 +971,62 @@ public final class LiveAXWindowService: WindowDriverProtocol {
         }
     }
 
+    private struct WindowAttributes {
+        var isMinimized = false
+        var isFullscreen = false
+        var role: String?
+        var subrole: String?
+        var title: String?
+        var frame: CGRect?
+    }
+
+    /// Reads everything a scan needs in a single round trip. Games answer AX only once per rendered frame, so reading
+    /// attributes one by one takes hundreds of milliseconds per window. Returns `nil` if the app did not answer in time.
+    private static func readWindowAttributes(_ elem: AXUIElement) -> WindowAttributes? {
+        let names = [
+            kAXMinimizedAttribute, "AXFullScreen", kAXRoleAttribute, kAXSubroleAttribute,
+            kAXTitleAttribute, kAXPositionAttribute, kAXSizeAttribute
+        ]
+        var valuesRef: CFArray?
+        let err = AXUIElementCopyMultipleAttributeValues(elem, names as CFArray, AXCopyMultipleAttributeOptions(), &valuesRef)
+        if err == .cannotComplete { return nil }
+        guard err == .success, let values = valuesRef as? [AnyObject], values.count == names.count else {
+            return WindowAttributes()
+        }
+
+        // Attributes that could not be read are returned as an AXValue wrapping their AXError
+        func axValue(_ index: Int) -> AXValue? {
+            CFGetTypeID(values[index]) == AXValueGetTypeID() ? (values[index] as! AXValue) : nil
+        }
+        for index in names.indices {
+            var itemError = AXError.success
+            if let value = axValue(index), AXValueGetType(value) == .axError,
+               AXValueGetValue(value, .axError, &itemError), itemError == .cannotComplete {
+                return nil
+            }
+        }
+
+        var out = WindowAttributes()
+        out.isMinimized = (values[0] as? NSNumber)?.boolValue ?? false
+        out.isFullscreen = (values[1] as? NSNumber)?.boolValue ?? false
+        out.role = values[2] as? String
+        out.subrole = values[3] as? String
+        out.title = values[4] as? String
+        var origin = CGPoint.zero
+        var size = CGSize.zero
+        if let position = axValue(5), let extent = axValue(6),
+           AXValueGetValue(position, .cgPoint, &origin), AXValueGetValue(extent, .cgSize, &size) {
+            out.frame = CGRect(origin: origin, size: size)
+        }
+        return out
+    }
+
     private static func readStringResult(_ elem: AXUIElement, _ attr: String) -> (value: String?, timedOut: Bool) {
         var ref: CFTypeRef?
         let err = AXUIElementCopyAttributeValue(elem, attr as CFString, &ref)
         if err == .cannotComplete { return (nil, true) }
         guard err == .success else { return (nil, false) }
         return (ref as? String, false)
-    }
-
-    private static func readBoolResult(_ elem: AXUIElement, _ attr: String) -> (value: Bool?, timedOut: Bool) {
-        var ref: CFTypeRef?
-        let err = AXUIElementCopyAttributeValue(elem, attr as CFString, &ref)
-        if err == .cannotComplete { return (nil, true) }
-        guard err == .success else { return (nil, false) }
-        return ((ref as? NSNumber)?.boolValue, false)
     }
 
     private static func readFrameResult(_ elem: AXUIElement) -> (frame: CGRect?, timedOut: Bool) {

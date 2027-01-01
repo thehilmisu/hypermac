@@ -134,6 +134,10 @@ public final class WindowAnimator {
         !tracks.isEmpty
     }
 
+    public func isAnimating(windowId: UInt32) -> Bool {
+        tracks[windowId] != nil
+    }
+
     /// Queues an interpolated bezier track if animations are enabled and duration > 5ms.
     /// Returns `true` when an async animation track was started, or `false` when the caller must apply `targetFrame` immediately.
     @discardableResult

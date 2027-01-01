@@ -135,6 +135,11 @@ public indirect enum DwindleNode: Codable, Equatable, Sendable {
         }
     }
 
+    /// Puts `newId` into the exact slot of `oldId`, keeping every split ratio intact.
+    public func replacing(_ oldId: UInt32, with newId: UInt32) -> DwindleNode {
+        contains(newId) ? self : swapping(oldId, newId)
+    }
+
     public func togglingSplit(around targetId: UInt32) -> DwindleNode {
         switch self {
         case .leaf:
